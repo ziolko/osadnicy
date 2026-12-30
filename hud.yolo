@@ -1,0 +1,598 @@
+// What lies over the picture: the stores' counts, the goals, the panel of what is chosen,
+// the buttons, the messages. Each part has an id, so that only what changed is shown again.
+import std/ui/item.{Item, el, span, text, svg, field}
+import data.{kinds, Kind}
+import grid
+import sim.{Game, Bld, oFlag, oBld}
+
+// What the player has chosen on the land.
+pub enum Chosen {
+  Nothing
+  Spot(Int)                     // a free node
+  FlagAt(Int)                   // a flag: a road is being laid from it
+  RoadAt(Int, Int)              // a road, and the node of it that was clicked
+  House(Int)                    // a building
+}
+
+let panelLook = "background: #2a2018ee; border-width: 1px; border-color: #c9a45a99; border-radius: 12px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45); color: #f6ead0"
+let gold = "#f2cc6b"
+
+func panel(spec: String, children: Array<Item>) -> Item { el(spec, children).css(panelLook) }
+
+// Rows of at most `across` items each: wrapping is not left to the layout.
+func rowsOf(items: Array<Item>, across: Int, gap: String) -> Item {
+  let! rows: Array<Item> = []
+  let! k = 0
+  while k < items.size() {
+    rows.append!(el("div.flex.items-center.${gap}", items.slice(k, (k + across).min(items.size()))))
+    k += across
+  }
+  el("div.flex.flex-col.${gap}", rows)
+}
+
+func button(label: String, action: String, tone: String = "#5a4326") -> Item {
+  span("div.px-3.py-1.rounded-lg.font-semibold.cursor-pointer.whitespace-nowrap", label).on(action).css("background: ${tone}; border-width: 1px; border-color: #c9a45a77; color: #fff3d6").cls("hover:bg-amber-900")
+}
+
+// --- little pictures ---
+
+func icon(inner: String, size: Float = 18.0) -> Item { svg("div", size, size, `<svg viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">${inner}</svg>`) }
+
+pub func goodIcon(kind: Int, size: Float = 18.0) -> Item {
+  let inner = match {
+    when kind == data.log => `<rect x="2" y="6" width="16" height="8" rx="4" fill="#8e5f3b"/><circle cx="15" cy="10" r="3.4" fill="#d9b07a"/><circle cx="15" cy="10" r="1.3" fill="#b0854f"/>`
+    when kind == data.plank => `<polygon points="2,13 14,4 18,6 6,15" fill="#d8b078"/><polygon points="2,16 14,7 18,9 6,18" fill="#b98c52"/>`
+    when kind == data.stone => `<polygon points="3,15 5,7 11,4 17,8 17,15 10,17" fill="#b4afa4"/><polygon points="5,7 11,4 12,10 7,11" fill="#d2cdc2"/>`
+    when kind == data.grain => `<path d="M10 18 L10 6" stroke="#b8963a" stroke-width="1.6" fill="none"/><ellipse cx="10" cy="5" rx="2" ry="3.2" fill="#e8c44a"/><ellipse cx="6.6" cy="8.5" rx="1.8" ry="3" fill="#e8c44a"/><ellipse cx="13.4" cy="8.5" rx="1.8" ry="3" fill="#e8c44a"/><ellipse cx="7" cy="13" rx="1.6" ry="2.6" fill="#d9b23c"/><ellipse cx="13" cy="13" rx="1.6" ry="2.6" fill="#d9b23c"/>`
+    when kind == data.flour => `<path d="M5 18 Q3 11 6 6 L14 6 Q17 11 15 18 Z" fill="#f2ede0"/><rect x="7" y="3" width="6" height="3.4" rx="1" fill="#d8d0bc"/><circle cx="10" cy="12" r="2.2" fill="#d8d0bc"/>`
+    when kind == data.waterJug => `<path d="M10 2 Q16 10 16 13 A6 6 0 0 1 4 13 Q4 10 10 2 Z" fill="#4c9ad8"/><ellipse cx="8" cy="13" rx="1.6" ry="2.6" fill="#a8d4f4"/>`
+    when kind == data.bread => `<ellipse cx="10" cy="11" rx="8" ry="5.4" fill="#c98a45"/><path d="M6 8 L8 12 M10 7.4 L12 11.4 M14 8.4 L15.4 11.4" stroke="#8a5a26" stroke-width="1.4" fill="none"/>`
+    when kind == data.fish => `<ellipse cx="9" cy="10" rx="6.4" ry="3.8" fill="#8fb8d6"/><polygon points="14,10 19,5.6 19,14.4" fill="#6e9cbe"/><circle cx="5.6" cy="9" r="1" fill="#1d2a36"/>`
+    when kind == data.coal => `<polygon points="3,14 6,6 12,4 17,9 15,16 8,17" fill="#2b2b32"/><polygon points="6,6 12,4 11,9 7,10" fill="#55555f"/>`
+    when kind == data.ironOre => `<polygon points="3,14 6,6 12,4 17,9 15,16 8,17" fill="#a0603f"/><circle cx="8" cy="9" r="1.6" fill="#c9ced6"/><circle cx="12.6" cy="12.4" r="1.4" fill="#c9ced6"/>`
+    when kind == data.iron => `<polygon points="2,15 5,8 15,8 18,15" fill="#97a3b3"/><polygon points="5,8 15,8 14,6 6,6" fill="#c3ccd8"/>`
+    when kind == data.sword => `<path d="M16.5 3 L7.4 12.1" stroke="#d2d9e2" stroke-width="2.6" fill="none"/><path d="M5 10 L10 15" stroke="#a8802c" stroke-width="2.2" fill="none"/><path d="M6.6 13.4 L3.4 16.6" stroke="#6a4424" stroke-width="2.4" fill="none"/>`
+    when kind == data.shield => `<path d="M10 2 L17 4.4 L17 10 Q17 15.4 10 18 Q3 15.4 3 10 L3 4.4 Z" fill="#2f6fc9"/><path d="M10 4.6 L10 15.6 M5 9 L15 9" stroke="#f2cc6b" stroke-width="1.8" fill="none"/>`
+    when kind == data.beer => `<rect x="4" y="6" width="9" height="11" rx="1.4" fill="#e0a830"/><rect x="3.4" y="4" width="10.2" height="3.6" rx="1.8" fill="#fff6e0"/><path d="M13 8.4 Q17 8.4 17 11.6 Q17 14.6 13 14.6" stroke="#e0a830" stroke-width="1.8" fill="none"/>`
+    when kind == data.goldOre => `<polygon points="3,14 6,6 12,4 17,9 15,16 8,17" fill="#9a8250"/><circle cx="8" cy="9" r="1.8" fill="#f4ce4e"/><circle cx="12.6" cy="12.4" r="1.6" fill="#f4ce4e"/>`
+    _ => `<circle cx="10" cy="10" r="7.4" fill="#e8bc3c"/><circle cx="10" cy="10" r="4.8" fill="#f8de7a"/>`
+  }
+  icon(inner, size: size)
+}
+
+func manIcon() -> Item { icon(`<circle cx="10" cy="5.4" r="3.4" fill="#f0c39a"/><path d="M4 18 Q4 9.6 10 9.6 Q16 9.6 16 18 Z" fill="#c9a26b"/>`) }
+
+func soldierIcon() -> Item { icon(`<circle cx="10" cy="6.4" r="3.2" fill="#f0c39a"/><path d="M6 6 Q6 1.6 10 1.6 Q14 1.6 14 6 Z" fill="#aeb6c2"/><path d="M4 18 Q4 10 10 10 Q16 10 16 18 Z" fill="#2f6fc9"/>`) }
+
+// The picture on a building's button.
+func kindIcon(kind: Int) -> Item {
+  let size = 26.0
+  let about = kinds.get(kind)
+  match {
+    when kind == data.forester => icon(`<rect x="8.6" y="13" width="2.8" height="5" fill="#6b4a2b"/><polygon points="10,2 16,10 4,10" fill="#44884a"/><polygon points="10,6 17,14.6 3,14.6" fill="#2f6b3a"/>`, size: size)
+    when kind == data.store => icon(`<rect x="3" y="6" width="14" height="11" rx="1" fill="#c9a26b"/><path d="M3 6 L17 17 M17 6 L3 17" stroke="#8e5f3b" stroke-width="1.6" fill="none"/><rect x="3" y="6" width="14" height="11" rx="1" fill="none" stroke="#8e5f3b" stroke-width="1.6"/>`, size: size)
+    when kind == data.guard => icon(`<rect x="7" y="8" width="6" height="10" fill="#8e5f3b"/><polygon points="5,8 15,8 10,3" fill="#5a6472"/><path d="M10 3 L10 1" stroke="#fff" stroke-width="1" fill="none"/>`, size: size)
+    when kind == data.tower => icon(`<rect x="6" y="6" width="8" height="12" fill="#c2bdb0"/><rect x="5" y="4" width="2.6" height="3" fill="#c2bdb0"/><rect x="8.7" y="4" width="2.6" height="3" fill="#c2bdb0"/><rect x="12.4" y="4" width="2.6" height="3" fill="#c2bdb0"/><rect x="8.8" y="12" width="2.4" height="6" fill="#5c3b22"/>`, size: size)
+    when kind == data.fort => icon(`<rect x="2" y="9" width="16" height="9" fill="#a39e94"/><rect x="2" y="5" width="4" height="13" fill="#c2bdb0"/><rect x="14" y="5" width="4" height="13" fill="#c2bdb0"/><rect x="7.6" y="3" width="4.8" height="15" fill="#c2bdb0"/><polygon points="7,3 13,3 10,0.4" fill="#bf4a2e"/><rect x="8.8" y="13" width="2.4" height="5" fill="#1b1714"/>`, size: size)
+    _ => goodIcon(about.makes, size: size)
+  }
+}
+
+// --- the top: what the stores hold ---
+
+func chip(picture: Item, count: Int, what: String, low: Bool = false) -> Item {
+  el("div.flex.items-center.gap-1.px-1", [picture, span("div.font-bold", "${count}").css(if low { "color: #ff9a7a" } else { "color: #fff3d6" })]).tip(what).css("min-width: 40px")
+}
+
+func bar() -> Item { el("div", []).css("width: 1px; align-self: stretch; background: #c9a45a55; margin: 0 2px") }
+
+pub func top(game: Game) -> Item {
+  let goods: (Array<Int>) -> Array<Item> = list => list.map(k => chip(goodIcon(k), game.total(k), data.goodNames.get(k), low: (k == data.plank || k == data.stone) && game.total(k) < 4))
+  panel("div#top.flex.flex-col.gap-1.px-2.py-1", [
+    el("div.flex.items-center.gap-1", [
+      chip(manIcon(), game.idleOf(game.me), "Wolni osadnicy w kasztelu"),
+      chip(soldierIcon(), game.soldierCount(), "Żołnierze"),
+      bar()
+    ].concat(goods([data.plank, data.stone, data.log])).concat([bar()]).concat(goods([data.fish, data.bread, data.grain, data.flour, data.waterJug]))),
+    el("div.flex.items-center.gap-1", goods([data.coal, data.ironOre, data.iron, data.goldOre]).concat([bar()]).concat(goods([data.sword, data.shield, data.beer, data.coin])))
+  ])
+}
+
+pub func topKey(game: Game) -> String {
+  let! parts: Array<String> = ["${game.idleOf(game.me)}", "${game.soldierCount()}"]
+  for let k in 0..data.goodCount { parts.append!("${game.total(k)}") }
+  parts.join(",")
+}
+
+// --- the goals ---
+
+struct Goal {
+  words: String
+  done: Bool
+}
+
+func goals(game: Game) -> Array<Goal> {
+  let! posts = 0
+  let! armed = false
+  for let b in game.blds {
+    if b.alive && b.done && b.owner == game.me && data.isArmy(b.kind) && b.soldiers.size() > 0 { posts += 1 }
+    if b.alive && b.owner == game.me && b.kind == data.armory && b.made > 0 { armed = true }
+  }
+  let mines = game.have(data.coalMine) > 0 && game.have(data.ironMine) > 0
+  let left = game.enemies()
+  [
+    Goal("Postaw chatę drwala i tartak", game.have(data.woodcutter) > 0 && game.have(data.sawmill) > 0),
+    Goal("Zbuduj chatę kamieniarza", game.have(data.quarry) > 0 || game.have(data.stoneMine) > 0),
+    Goal("Obsadź strażnicę, by przesunąć granice", posts > 0),
+    Goal("Znajdź skarb pod słupem światła", (game.found.at(game.me) ?? 0) > 0),
+    Goal("Zadbaj o jedzenie: rybak albo piekarnia", game.have(data.fisher) > 0 || game.have(data.bakery) > 0),
+    Goal("Uruchom kopalnię węgla i kopalnię żelaza", mines),
+    Goal("Wytop żelazo i wykuj broń w zbrojowni", armed),
+    Goal("Uwarz piwo: bez niego nie ma rekrutów", game.have(data.brewery) > 0),
+    Goal("Zdobądź sławę: awansuj osadę na Gród", game.rankOf(game.me) >= 2),
+    if game.versus() { Goal("Zdobądź kasztel przeciwnika", wonBy(game)) } else { Goal("Pokonaj rozbójników (warowni wroga: ${left})", left == 0) }
+  ]
+}
+
+pub func quests(game: Game, open: Bool) -> Item {
+  let all = goals(game)
+  let done = all.filter(g => g.done).size()
+  let! rows: Array<Item> = [
+    el("div.flex.items-center.justify-between.gap-3.cursor-pointer", [
+      span("div.font-bold", "Cele osady").css("color: ${gold}; font-size: 14px"),
+      span("div.text-xs", "${done} / ${all.size()}  ${if open { "-" } else { "+" }}").css("color: #d8c9a4")
+    ]).on("quests")
+  ]
+  if open {
+    for let g in all {
+      rows.append!(el("div.flex.items-center.gap-2", [
+        el("div", []).css("width: 10px; height: 10px; border-radius: 5px; flex-shrink: 0; ${if g.done { "background: #7ed957" } else { "border-width: 2px; border-color: #c9a45a" }}"),
+        span("div.text-xs", g.words).css(if g.done { "color: #a9b89a; text-decoration: line-through" } else { "color: #f6ead0" })
+      ]))
+    }
+  }
+  panel("div#quests.flex.flex-col.gap-1.px-3.py-2", rows).css("width: 290px")
+}
+
+pub func questsKey(game: Game, open: Bool) -> String { "${open} ${goals(game).map(g => "${g.done}${g.words}").join("")}" }
+
+// --- the panel of what is chosen ---
+
+func cost(kind: Int) -> Item {
+  let about = kinds.get(kind)
+  let! parts: Array<Item> = []
+  if about.planks > 0 {
+    parts.append!(goodIcon(data.plank, size: 13.0))
+    parts.append!(span("div", "${about.planks}"))
+  }
+  if about.stones > 0 {
+    parts.append!(goodIcon(data.stone, size: 13.0))
+    parts.append!(span("div", "${about.stones}"))
+  }
+  el("div.flex.items-center.gap-1.text-xs", parts).css("color: #d8c9a4")
+}
+
+func buildButton(kind: Int, note: String) -> Item {
+  let about = kinds.get(kind)
+  el("div.flex.items-center.gap-2.px-2.py-1.rounded-lg.cursor-pointer", [
+    kindIcon(kind),
+    el("div.flex.flex-col", [span("div.font-semibold.whitespace-nowrap", about.name).css("font-size: 12.5px"), el("div.flex.items-center.gap-2", [cost(kind), span("div.text-xs", note).css("color: #8fd0ff")])])
+  ]).on("build:${kind}").tip(about.about).css("background: #4a371f; border-width: 1px; border-color: #c9a45a55; width: 172px; flex-shrink: 0").cls("hover:bg-amber-900")
+}
+
+func heading(title: String, under: String) -> Item {
+  el("div.flex.flex-col", [span("div.font-bold", title).css("color: ${gold}; font-size: 15px"), span("div.text-xs", under).css("color: #d8c9a4; max-width: 520px")])
+}
+
+func spotPanel(game: Game, n: Int) -> Array<Item> {
+  let room = game.roomAt(n)
+  if game.owner.get(n) != game.me { return [heading("Poza granicami", "Budować można tylko na własnej ziemi. Granice przesuwają strażnice, wieże i twierdze.")] }
+  let! buttons: Array<Item> = []
+  for let kind in data.menu {
+    if game.canBuild(kind, n) {
+      let note = if data.isMine(kind) { "złoże: ${game.lodeAt(n, kind)}" } else { "" }
+      if !data.isMine(kind) || game.lodeAt(n, kind) > 0 { buttons.append!(buildButton(kind, note)) }
+    }
+  }
+  if game.canFlag(n) {
+    buttons.append!(el("div.flex.items-center.gap-2.px-2.py-1.rounded-lg.cursor-pointer", [
+      el("div", []).css("width: 26px; height: 26px; border-radius: 6px; background: #3478e8; flex-shrink: 0"), span("div.font-semibold", "Flaga").css("font-size: 12.5px")
+    ]).on("flag").tip("Flaga dzieli drogę na odcinki: każdy odcinek ma własnego tragarza.").css("background: #4a371f; border-width: 1px; border-color: #c9a45a55; width: 172px").cls("hover:bg-amber-900"))
+  }
+  let title = match room {
+    0 => "Tutaj nic się nie zmieści"
+    1 => "Miejsce na flagę"
+    2 => "Miejsce na chatę"
+    3 => "Miejsce na dom"
+    4 => "Miejsce na duży budynek"
+    _ => "Miejsce na kopalnię"
+  }
+  let under = match {
+    when room == 0 => "Za stromo, za ciasno albo coś tu już stoi. Włącz pomoc budowlaną (spacja), by zobaczyć wolne miejsca."
+    when room == 5 && buttons.size() <= 1 => "Pod tym zboczem nie ma złóż. Bryłki w pomocy budowlanej pokazują, gdzie co leży."
+    _ => "Wybierz, co ma tu stanąć. Budynek trzeba połączyć drogą z kasztelem."
+  }
+  [heading(title, under), rowsOf(buttons, 4, "gap-1")]
+}
+
+func stockRow(label: String, items: Array<Item>) -> Item {
+  el("div.flex.items-center.gap-2", [span("div.text-xs", label).css("color: #d8c9a4; width: 74px")].concat(items))
+}
+
+func amount(kind: Int, words: String) -> Item {
+  el("div.flex.items-center.gap-1", [goodIcon(kind, size: 16.0), span("div.font-semibold", words)]).tip(data.goodNames.get(kind))
+}
+
+func ranks(soldiers: Array<Int>) -> String {
+  let names = ["szeregowy", "kapral", "sierżant", "rycerz"]
+  let! parts: Array<String> = []
+  for let r in 0..4 {
+    let many = soldiers.filter(s => s == r).size()
+    if many > 0 { parts.append!("${many} × ${names.get(r)}") }
+  }
+  if parts.size() == 0 { "brak" } else { parts.join(", ") }
+}
+
+func housePanel(game: Game, id: Int) -> Array<Item> {
+  let b = game.blds.get(id)
+  let about = kinds.get(b.kind)
+  let foe = b.owner != game.me
+  let prize = data.isArmy(b.kind) || b.kind == data.castle
+  let! rows: Array<Item> = [heading(houseName(game, b), match {
+    when foe && prize => "Zdobądź ją, wysyłając żołnierzy z pobliskich strażnic i wież."
+    when foe => "Budynek przeciwnika. Zdobywać można tylko jego strażnice, wieże, twierdze i kasztel: gdy padną, a ziemia zmieni właściciela, ten budynek spłonie."
+    _ => about.about
+  })]
+  rows.append!(span("div.font-semibold", game.status(id)).css("color: #ffe9b0"))
+  if foe && !prize { return rows }
+  if foe {
+    let ready = game.ready(id)
+    if ready > 0 {
+      rows.append!(el("div.flex.items-center.gap-2", [button("Wyślij żołnierza", "attack:1", tone: "#8a2a24"), button("Wyślij wszystkich (${ready})", "attack:${ready}", tone: "#8a2a24")]))
+    } else {
+      rows.append!(span("div.text-xs", "Brak żołnierzy w zasięgu. Postaw placówkę nie dalej niż 18 pól stąd i obsadź ją co najmniej dwoma żołnierzami: jeden zawsze zostaje na straży.").css("color: #ffb49a; max-width: 460px"))
+    }
+    return rows
+  }
+  if !b.done {
+    let all = about.planks + about.stones
+    let part = if all > 0 { (b.usedPlanks + b.usedStones) * 100 / all } else { 0 }
+    rows.append!(el("div", [el("div", []).css("width: ${part}%; height: 8px; background: #7ed957; border-radius: 4px")]).css("width: 260px; height: 8px; background: #00000055; border-radius: 4px"))
+    let! needs: Array<Item> = []
+    if about.planks > 0 { needs.append!(amount(data.plank, "${b.usedPlanks + b.stock.get(data.plank)} / ${about.planks}")) }
+    if about.stones > 0 { needs.append!(amount(data.stone, "${b.usedStones + b.stock.get(data.stone)} / ${about.stones}")) }
+    rows.append!(stockRow("Dostarczono", needs))
+  } else {
+    if data.isStore(b.kind) {
+      let! held: Array<Item> = []
+      for let k in 0..data.goodCount {
+        if b.stock.get(k) > 0 { held.append!(amount(k, "${b.stock.get(k)}")) }
+      }
+      rows.append!(rowsOf(held, 7, "gap-2"))
+      if b.kind == data.castle { rows.append!(stockRow("Rezerwa", [span("div.font-semibold", "${b.soldiers.size()} żołnierzy, ${game.idleOf(game.me)} osadników")])) }
+    }
+    if about.needs.size() > 0 && !data.isStore(b.kind) {
+      rows.append!(stockRow(if data.isMine(b.kind) { "Jedzenie" } else { "Surowce" }, about.needs.map(k => amount(k, "${b.stock.get(k)}"))))
+    }
+    if about.makes >= 0 { rows.append!(stockRow("Wytworzono", [amount(if b.kind == data.armory && b.phase % 2 == 1 { data.shield } else { about.makes }, "${b.made}")])) }
+    if data.isMine(b.kind) { rows.append!(stockRow("Złoże", [span("div.font-semibold", "${game.lodeAt(b.node, b.kind)}")])) }
+    if data.isArmy(b.kind) { rows.append!(stockRow("Załoga", [span("div.font-semibold", ranks(b.soldiers))])) }
+  }
+  if b.kind != data.castle { rows.append!(el("div.flex", [button("Zburz", "demolish", tone: "#6a2a22")])) }
+  rows
+}
+
+pub func context(game: Game, chosen: Chosen) -> Item {
+  let rows: Array<Item> = match chosen {
+    Nothing => [
+      heading("Kasztelania", "Kliknij wolne pole, by coś zbudować. Kliknij flagę, by poprowadzić od niej drogę. Kliknij budynek, by zobaczyć, co robi.")
+    ]
+    Spot(let n) => spotPanel(game, n)
+    FlagAt(let f) => {
+      let flag = game.flags.get(f)
+      let! buttons: Array<Item> = [button("Gotowe", "cancel")]
+      if flag.bld < 0 { buttons.append!(button("Usuń flagę", "unflag", tone: "#6a2a22")) }
+      [
+        heading("Droga od flagi", "Wskaż flagę lub wolne pole i kliknij: droga pobiegnie najkrótszym szlakiem, a po drodze staną flagi. Im więcej flag, tym więcej tragarzy i sprawniejszy transport."),
+        stockRow("Przy fladze", [span("div.font-semibold", "${flag.goods.size()} towarów, ${flag.roads.size()} dróg")]),
+        el("div.flex.gap-2", buttons)
+      ]
+    }
+    RoadAt(let r, let n) => {
+      let road = game.roads.get(r)
+      let! buttons: Array<Item> = []
+      if game.canFlag(n) { buttons.append!(button("Postaw tu flagę", "roadflag")) }
+      buttons.append!(button("Rozbierz drogę", "unroad", tone: "#6a2a22"))
+      [
+        heading("Droga", if road.man >= 0 { "Tragarz nosi towary między flagami na jej końcach." } else { "Czeka na tragarza z kasztelu." }),
+        el("div.flex.gap-2", buttons)
+      ]
+    }
+    House(let id) => housePanel(game, id)
+  }
+  panel("div#ctx.absolute.flex.flex-col.gap-2.px-3.py-2", rows).css("left: 12px; bottom: 12px")
+}
+
+pub func contextKey(game: Game, chosen: Chosen) -> String {
+  match chosen {
+    Nothing => "none"
+    Spot(let n) => "spot ${n} ${game.roomAt(n)} ${game.owner.get(n)}"
+    FlagAt(let f) => "flag ${f} ${game.flags.get(f).goods.size()} ${game.flags.get(f).roads.size()} ${game.flags.get(f).bld}"
+    RoadAt(let r, let n) => "road ${r} ${n} ${game.roads.get(r).man >= 0}"
+    House(let id) => {
+      let b = game.blds.get(id)
+      "house ${id} ${b.owner} ${b.done} ${b.usedPlanks} ${b.usedStones} ${b.made} ${b.soldiers.size()} ${b.soldiers.sum()} ${game.status(id)} ${b.stock.map(s => "${s}").join(",")} ${if b.owner != game.me { game.ready(id) } else { 0 }} ${if b.kind == data.castle { game.idleOf(game.me) } else { 0 }}"
+    }
+  }
+}
+
+// --- the buttons in the corner ---
+
+func small(label: String, action: String, on: Bool = false, tip: String = "") -> Item {
+  span("div.rounded-lg.font-bold.cursor-pointer.text-center", label).on(action).tip(tip)
+    .css("min-width: 30px; padding: 4px 7px; border-width: 1px; border-color: #c9a45a77; color: #fff3d6; background: ${if on { "#b07a22" } else { "#4a371f" }}")
+    .cls("hover:bg-amber-900")
+}
+
+// role: 0 a game alone, 1 the host of a duel, 2 its guest; note: how the connection is.
+pub func corner(speed: Int, marks: Bool, sure: Bool, role: Int = 0, note: String = "") -> Item {
+  let! rows: Array<Item> = []
+  if role == 0 {
+    rows.append!(el("div.flex.gap-1.items-center", [
+      small("II", "speed:0", on: speed == 0, tip: "Pauza (P)"), small("1×", "speed:1", on: speed == 1, tip: "Zwykłe tempo (1)"), small("2×", "speed:2", on: speed == 2, tip: "Szybciej (2)"),
+      small("4×", "speed:4", on: speed == 4, tip: "Najszybciej (3)")
+    ]))
+  } else {
+    rows.append!(span("div.text-xs.font-semibold", note).css("color: #8fd0ff; max-width: 210px; line-height: 1.35"))
+  }
+  rows.append!(el("div.flex.gap-1.items-center", [
+    small("+", "zoom:in", tip: "Przybliż (R)"), small("-", "zoom:out", tip: "Oddal (F)"), small("<", "turn:left", tip: "Obróć (Q)"), small(">", "turn:right", tip: "Obróć (E)")
+  ]))
+  rows.append!(small(if marks { "Pomoc budowlana: wł." } else { "Pomoc budowlana" }, "marks", on: marks, tip: "Pokazuje, co gdzie się zmieści i jakie złoża kryją góry (spacja)"))
+  if role != 2 { rows.append!(small(if sure { "Na pewno? Kliknij ponownie" } else { if role == 1 { "Nowa wyspa dla obu" } else { "Nowa gra" } }, "newgame", on: sure, tip: "Zaczyna od nowa na innej wyspie")) }
+  if role == 0 {
+    rows.append!(small("Pojedynek przez sieć", "lobby", tip: "Załóż pojedynek dwóch graczy albo dołącz do niego"))
+  } else {
+    rows.append!(small("Opuść pojedynek", "leave", tip: "Wraca do gry jednoosobowej"))
+  }
+  panel("div#corner.absolute.flex.flex-col.gap-2.px-2.py-2", rows).css("right: 12px; bottom: 12px")
+}
+
+// --- what the mouse is over ---
+
+func houseAt(game: Game, node: Int) -> Int {
+  if node < 0 { return -1 }
+  let o = game.obj.get(node)
+  if o == oBld || o == sim.oYard { game.objv.get(node) } else { -1 }
+}
+
+func houseName(game: Game, b: Bld) -> String {
+  match {
+    when b.owner == game.me => kinds.get(b.kind).name
+    when game.versus() => "Przeciwnik: ${kinds.get(b.kind).name}"
+    _ => "Rozbójnicy: ${kinds.get(b.kind).name}"
+  }
+}
+
+// Whether the player at this computer has won, or lost.
+pub func wonBy(game: Game) -> Bool { if game.versus() && game.me == 2 { game.lost } else { game.won } }
+
+pub func lostBy(game: Game) -> Bool { if game.versus() && game.me == 2 { game.won } else { game.lost } }
+
+// The name of the building under the mouse, and what it is doing.
+func treasureAt(game: Game, node: Int) -> Bool { node >= 0 && game.hoards.any(h => grid.distance(h, node) < 1.3) }
+
+pub func hint(game: Game, node: Int) -> Item {
+  let id = houseAt(game, node)
+  if id < 0 {
+    if !treasureAt(game, node) { return el("div#hint", []) }
+    return el("div#hint.flex.items-center.gap-2.px-3.py-1.rounded-lg", [
+      span("div.font-bold.whitespace-nowrap", "Skarb").css("color: ${gold}; font-size: 14px"),
+      span("div.text-xs.whitespace-nowrap", "Przesuń granice osady nad to miejsce, a skarb będzie Twój.").css("color: #f6ead0")
+    ]).css("background: #1d1610ee; border-width: 1px; border-color: #c9a45a99; align-self: flex-start")
+  }
+  let b = game.blds.get(id)
+  el("div#hint.flex.items-center.gap-2.px-3.py-1.rounded-lg", [
+    span("div.font-bold.whitespace-nowrap", houseName(game, b)).css("color: ${gold}; font-size: 14px"),
+    span("div.text-xs.whitespace-nowrap", game.status(id)).css("color: #f6ead0")
+  ]).css("background: #1d1610ee; border-width: 1px; border-color: #c9a45a99; align-self: flex-start")
+}
+
+pub func hintKey(game: Game, node: Int) -> String {
+  let id = houseAt(game, node)
+  match {
+    when id >= 0 => "${id} ${game.status(id)}"
+    when treasureAt(game, node) => "treasure"
+    _ => ""
+  }
+}
+
+// --- messages ---
+
+pub func toasts(lines: Array<String>) -> Item {
+  el("div#toasts.flex.flex-col.gap-1", lines.map(line => span("div.px-3.py-1.rounded-lg.font-semibold", line).css("background: #1d1610dd; color: #ffe9b0; border-width: 1px; border-color: #c9a45a66; align-self: flex-start")))
+}
+
+pub func intro(shown: Bool, saved: Bool, address: String = "", level: Int = 1) -> Item {
+  if !shown { return el("div#intro", []) }
+  let line: (String, String) -> Item = (keys, what) => el("div.flex.gap-3", [span("div.font-bold", keys).css("color: ${gold}; width: 150px; text-align: right"), span("div", what)])
+  panel("div#intro.absolute.flex.flex-col.gap-3.px-6.py-5", [
+    span("div.font-black", "Kasztelania").css("font-size: 34px; color: ${gold}"),
+    span("div", "Twoi osadnicy przybili do nieznanej wyspy. Zbuduj osadę: ścinaj drzewa, tnij deski, łup kamień, prowadź drogi i przesuwaj granice. Gdy kuźnie dadzą miecze, a browar piwo, zdobądź trzy warownie rozbójników, którzy trzymają resztę wyspy.").css("max-width: 520px; line-height: 1.5"),
+    span("div.text-sm", "Wszystko, co wytworzysz, przynosi sławę: z nią osada awansuje aż do Kasztelanii, a każdy stopień daje nagrodę i trwały przywilej. Wykonuj zlecenia kupców, decyduj, co zrobić z gośćmi i kłopotami, i szukaj skarbów pod słupami złotego światła.").css("max-width: 520px; line-height: 1.45; color: #ffe9b0"),
+    el("div.flex.flex-col.gap-1.text-sm", [
+      line("W A S D / strzałki", "przesuwanie mapy (albo przeciągnij ją myszą)"),
+      line("Q E", "obrót kamery"),
+      line("R F", "przybliżanie i oddalanie"),
+      line("Spacja", "pomoc budowlana: co gdzie się zmieści"),
+      line("1 2 3, P", "tempo gry i pauza"),
+      line("Esc / prawy przycisk", "anuluj wybór")
+    ]),
+    el("div.flex.gap-2.items-center", [
+      span("div.text-sm", "Rozbójnicy w nowej grze:").css("color: #d8c9a4"),
+      small("Łagodni", "level:0", on: level == 0, tip: "Rzadsze i mniejsze napady"),
+      small("Zwykli", "level:1", on: level == 1, tip: "Tak, jak gra była pomyślana"),
+      small("Srodzy", "level:2", on: level == 2, tip: "Częstsze i większe napady, więcej warowni")
+    ]),
+    el("div.flex.gap-2", if saved { [button("Graj dalej", "intro", tone: "#2f7a3a"), button("Nowa wyspa", "fresh")] } else { [button("Zaczynamy", "intro", tone: "#2f7a3a")] }),
+    el("div", []).css("height: 1px; background: #c9a45a55"),
+    span("div.font-bold", "Pojedynek przez sieć").css("color: ${gold}; font-size: 15px"),
+    span("div.text-xs", "Dwóch graczy, każdy z własnym kasztelem i gospodarką, bez rozbójników: wygrywa ten, kto zdobędzie kasztel przeciwnika. Jeden zakłada pojedynek, drugi dołącza, podając jego adres. YOLO otwiera port ${port} tylko dla tego komputera, więc z innego trzeba go najpierw przekierować tunelem (na przykład: ssh -L ${port}:127.0.0.1:${port} komputer-gospodarza) i dołączyć do 127.0.0.1. Gra jednoosobowa czeka zapisana.").css("color: #d8c9a4; max-width: 520px; line-height: 1.45"),
+    el("div.flex.gap-2.items-center", [
+      button("Załóż pojedynek", "host"),
+      field("input#address", "adres gospodarza", value: address).css("width: 190px; background: #1d1610; color: #fff3d6; border-width: 1px; border-color: #c9a45a77; border-radius: 8px; padding: 4px 8px"),
+      button("Dołącz", "join")
+    ])
+  ]).css("left: 50%; top: 8%; margin-left: -290px; width: 580px")
+}
+
+pub let port = 7777
+
+pub func defeat(shown: Bool, game: Game, role: Int = 0) -> Item {
+  if !shown { return el("div#defeat", []) }
+  let minutes = (game.time / 60.0).toInt()
+  let words = if role == 0 { "Po ${minutes} minutach rozbójnicy wdarli się do kasztelu. Następnym razem obsadź strażnice wcześniej i trzymaj w nich więcej żołnierzy." } else { "Po ${minutes} minutach przeciwnik zdobył Twój kasztel. Pojedynek przegrany." }
+  panel("div#defeat.absolute.flex.flex-col.gap-3.items-center.px-8.py-6", [
+    span("div.font-black", "Kasztel padł").css("font-size: 38px; color: #ff8a70"),
+    span("div", words).css("max-width: 420px; text-align: center; line-height: 1.5"),
+    stats(game),
+    el("div.flex.gap-2", ends(role))
+  ]).css("left: 50%; top: 18%; margin-left: -250px; width: 500px")
+}
+
+// What the settlement achieved, at the end of a game.
+func stats(game: Game) -> Item {
+  let me = game.me
+  let cell: (String, String) -> Item = (label, value) => el("div.flex.flex-col.items-center", [span("div.font-black", value).css("font-size: 20px; color: ${gold}"), span("div.text-xs", label).css("color: #d8c9a4")]).css("width: 100px")
+  el("div.flex.flex-col.gap-2", [
+    el("div.flex.gap-1.justify-center", [
+      cell("minut", "${(game.time / 60.0).toInt()}"), cell("stopień", data.rankNames.get(game.rankOf(me))), cell("sławy", "${game.fameOf(me)}"), cell("budynków", "${game.raised.at(me) ?? 0}")
+    ]),
+    el("div.flex.gap-1.justify-center", if game.versus() { [cell("skarbów", "${game.found.at(me) ?? 0}")] } else { [cell("skarbów", "${game.found.at(me) ?? 0}"), cell("zleceń", "${game.deals}"), cell("rozbójnicy", data.levelNames.get(game.level))] })
+  ]).css("padding: 8px; border-radius: 10px; background: #00000033")
+}
+
+// The buttons under the end of a game.
+func ends(role: Int) -> Array<Item> {
+  match role {
+    0 => [button("Nowa wyspa", "newgame!", tone: "#2f7a3a")]
+    1 => [button("Rewanż na nowej wyspie", "newgame!", tone: "#2f7a3a"), button("Opuść pojedynek", "leave")]
+    _ => [span("div.text-xs", "Gospodarz może zacząć rewanż na nowej wyspie.").css("color: #d8c9a4; align-self: center"), button("Opuść pojedynek", "leave")]
+  }
+}
+
+// best: the record in minutes for this game's robbers, 0 for none; fresh: this game set it.
+pub func victory(shown: Bool, game: Game, role: Int = 0, best: Int = 0, fresh: Bool = false) -> Item {
+  if !shown { return el("div#victory", []) }
+  let minutes = (game.time / 60.0).toInt()
+  let words = if role == 0 { "Ostatnia warownia padła po ${minutes} minutach. Cała wyspa należy do Twojej kasztelanii." } else { "Kasztel przeciwnika padł po ${minutes} minutach. Pojedynek wygrany!" }
+  let! rows: Array<Item> = [
+    span("div.font-black", "Zwycięstwo!").css("font-size: 38px; color: ${gold}"),
+    span("div", words).css("max-width: 420px; text-align: center; line-height: 1.5"),
+    stats(game)
+  ]
+  if role == 0 && best > 0 {
+    rows.append!(span("div.font-bold", if fresh { "Nowy rekord! Najszybsze zwycięstwo z tymi rozbójnikami." } else { "Rekord z tymi rozbójnikami: ${best} min." }).css(if fresh { "color: #7ed957" } else { "color: #d8c9a4" }))
+  }
+  rows.append!(el("div.flex.gap-2", if role == 0 { [button("Graj dalej", "continue", tone: "#2f7a3a"), button("Nowa wyspa", "newgame!")] } else { ends(role) }))
+  panel("div#victory.absolute.flex.flex-col.gap-3.items-center.px-8.py-6", rows).css("left: 50%; top: 16%; margin-left: -250px; width: 500px")
+}
+
+// --- fame, contracts, events ---
+
+func clock(seconds: Int) -> String { "${seconds / 60}:${"${seconds % 60}".padStart(2, '0')}" }
+
+func meter(part: Int, color: String, width: Int) -> Item {
+  el("div", [el("div", []).css("width: ${part.clamp(0, 100)}%; height: 7px; background: ${color}; border-radius: 4px")]).css("width: ${width}px; height: 7px; background: #00000066; border-radius: 4px")
+}
+
+// The settlement's rank and the fame on the way to the next.
+pub func rank(game: Game) -> Item {
+  let me = game.me
+  let r = game.rankOf(me)
+  let fame = game.fameOf(me)
+  let top = r >= 5
+  let from = data.rankFame.get(r)
+  let to = if top { from } else { data.rankFame.get(r + 1) }
+  let part = if top { 100 } else { (fame - from) * 100 / (to - from).max(1) }
+  let! perks: Array<String> = []
+  for let k in 1..(r + 1) { perks.append!(data.rankPerks.get(k)) }
+  let tip = "${if perks.size() > 0 { "Masz: ${perks.join(" ")}" } else { "Sława rośnie z każdym wytworzonym towarem, budynkiem, skarbem i zdobyczą." }}${if top { "" } else { " Dalej: ${data.rankNames.get(r + 1)}, ${data.rankPerks.get(r + 1)}" }}"
+  let dots = Array.generate(5, k => el("div", []).css("width: 8px; height: 8px; border-radius: 4px; ${if k < r { "background: ${gold}" } else { "border-width: 1px; border-color: #c9a45a" }}"))
+  panel("div#rank.flex.items-center.gap-3.px-3.py-1", [
+    el("div.flex.flex-col", [
+      span("div.font-black.whitespace-nowrap", data.rankNames.get(r)).css("color: ${gold}; font-size: 16px"),
+      el("div.flex.gap-1", dots)
+    ]),
+    el("div.flex.flex-col.gap-1", [
+      span("div.text-xs.whitespace-nowrap", if top { "${fame} sławy: najwyższy stopień" } else { "Sława ${fame} / ${to}: dalej ${data.rankNames.get(r + 1)}" }).css("color: #d8c9a4"),
+      meter(part, gold, 210)
+    ])
+  ]).tip(tip).css("align-self: flex-start")
+}
+
+pub func rankKey(game: Game) -> String { "${game.me} ${game.rankOf(game.me)} ${game.fameOf(game.me)}" }
+
+// The contract under way.
+pub func deal(game: Game) -> Item {
+  if game.versus() || game.dealKind < 0 || game.won || game.lost { return el("div#deal", []) }
+  let k = game.dealKind
+  let need = game.dealNeed
+  let done = game.dealDone().min(need)
+  let left = game.dealLeft.toInt().max(0)
+  panel("div#deal.flex.flex-col.gap-1.px-3.py-2", [
+    el("div.flex.items-center.justify-between.gap-3", [
+      span("div.font-bold", "Zlecenie kupców").css("color: ${gold}; font-size: 14px"),
+      span("div.text-xs.font-bold", clock(left)).css(if left < 60 { "color: #ff9a7a" } else { "color: #d8c9a4" })
+    ]),
+    el("div.flex.items-center.gap-2", [goodIcon(k, size: 22.0), span("div.font-semibold", "Wytwórz: ${need} × ${data.goodNames.get(k)}")]),
+    el("div.flex.items-center.gap-2", [meter(done * 100 / need.max(1), "#7ed957", 200), span("div.text-xs.font-bold", "${done} / ${need}")]),
+    span("div.text-xs", "Nagroda: ${game.dealFame()} sławy i ${game.giftWords(game.dealGift)}").css("color: #8fd0ff"),
+    el("div.flex", [small("Odrzuć zlecenie", "dropdeal", tip: "Kupcy przyjdą z innym za minutę")])
+  ]).css("width: 290px")
+}
+
+pub func dealKey(game: Game) -> String { "${game.dealKind} ${game.dealDone()} ${game.dealNeed} ${game.dealLeft.toInt()} ${game.won} ${game.lost}" }
+
+// An event that waits for the player's choice.
+pub func event(game: Game) -> Item {
+  match game.card() {
+    None => el("div#event", [])
+    Some(let c) => {
+      let! choices: Array<Item> = []
+      for Indexed(let k, let words) in c.choices.enumerate() {
+        if c.can.get(k) {
+          choices.append!(button(words, "decide:${k}", tone: if k == 0 && c.choices.size() > 1 { "#2f7a3a" } else { "#5a4326" }))
+        } else {
+          choices.append!(span("div.px-3.py-1.rounded-lg.font-semibold.whitespace-nowrap", words).tip("Brakuje towarów w magazynach").css("background: #3a3026; color: #8f846f; border-width: 1px; border-color: #c9a45a33"))
+        }
+      }
+      panel("div#event.absolute.flex.flex-col.gap-2.px-5.py-4", [
+        span("div.text-xs.font-bold", "WYDARZENIE").css("color: #d8c9a4"),
+        span("div.font-black", c.title).css("font-size: 24px; color: ${gold}"),
+        span("div", c.words).css("line-height: 1.45"),
+        el("div.flex.flex-col.gap-1", choices).css("align-items: flex-start"),
+        el("div.flex.items-center.gap-2", [meter((game.eventLeft * 100.0 / 75.0).toInt(), "#c9a45a", 120), span("div.text-xs", "Bez decyzji: ${c.choices.get(c.choices.size() - 1)}").css("color: #a8987a")])
+      ]).css("left: 50%; top: 11%; margin-left: -260px; width: 520px")
+    }
+  }
+}
+
+pub func eventKey(game: Game) -> String {
+  match game.card() {
+    None => ""
+    Some(let c) => "${game.event} ${game.eventArg} ${c.can.map(x => "${x}").join(",")} ${(game.eventLeft / 3.0).toInt()}"
+  }
+}
+
+// Great news, big over the land: "title|words".
+pub func banner(text: String) -> Item {
+  if text == "" { return el("div#banner", []) }
+  let split = text.splitOnce("|")
+  let title = split.map(t => t.before) ?? text
+  let words = split.map(t => t.after) ?? ""
+  el("div#banner.absolute.flex.flex-col.items-center.gap-1.px-8.py-4.rounded-xl", [
+    span("div.font-black", title).css("font-size: 32px; color: ${gold}"),
+    span("div", words).css("text-align: center; line-height: 1.45; max-width: 460px")
+  ]).css("left: 50%; top: 30%; margin-left: -260px; width: 520px; background: #1d1610e8; border-width: 2px; border-color: #f2cc6b; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5)")
+}

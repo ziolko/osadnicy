@@ -1,0 +1,253 @@
+// A builder of meshes with a colour at each corner: boxes, roofs, cones and blobs put
+// together into houses, trees and people. Faces are flat, as in a model cut from paper.
+import std/math
+import std/scene.{Mesh}
+import std/space.{Vec3}
+
+// A colour made darker or lighter: its red, green and blue times a number.
+pub func tone(color: Int, by: Float) -> Int {
+  let part: (Int) -> Int = shift => (((color >> shift) & 255).toFloat() * by).toInt().clamp(0, 255)
+  (part(24) << 24) | (part(16) << 16) | (part(8) << 8) | (color & 255)
+}
+
+// From one colour to another: 0.0 the first, 1.0 the second.
+pub func blend(a: Int, b: Int, t: Float) -> Int {
+  let part: (Int) -> Int = shift => math.mix(((a >> shift) & 255).toFloat(), ((b >> shift) & 255).toFloat(), t).toInt().clamp(0, 255)
+  (part(24) << 24) | (part(16) << 16) | (part(8) << 8) | part(0)
+}
+
+func speck(a: Int, b: Int) -> Float {
+  let! h = (a * 73856093 + b * 19349663 + 1013904223) & 0xFFFFFFFF
+  h = ((h ^ (h >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
+  h = ((h ^ (h >> 12)) * 0x297A2D39) & 0xFFFFFFFF
+  ((h ^ (h >> 15)) & 0xFFFF).toFloat() / 65536.0
+}
+
+pub struct Build {
+  p: Array<Float> = []
+  n: Array<Float> = []
+  c: Array<Int> = []
+  i: Array<Int> = []
+  // Where what is added next goes: moved there, turned about y, made larger.
+  ox: Float = 0.0
+  oy: Float = 0.0
+  oz: Float = 0.0
+  cos: Float = 1.0
+  sin: Float = 0.0
+  scale: Float = 1.0
+}
+
+impl Build {
+  pub func mesh() -> Mesh { Mesh(self.p, self.i, normals: self.n, colors: self.c) }
+
+  // What follows is placed here, turned about y by an angle.
+  pub func at!(x: Float, y: Float, z: Float, turn: Float = 0.0, scale: Float = 1.0) -> Unit {
+    self.ox = x
+    self.oy = y
+    self.oz = z
+    self.cos = math.cos(turn)
+    self.sin = math.sin(turn)
+    self.scale = scale
+  }
+
+  func corner!(v: Vec3, normal: Vec3, color: Int) -> Unit {
+    let s = self.scale
+    self.p.append!(self.ox + (v.x * self.cos + v.z * self.sin) * s)
+    self.p.append!(self.oy + v.y * s)
+    self.p.append!(self.oz + (v.z * self.cos - v.x * self.sin) * s)
+    self.n.append!(normal.x * self.cos + normal.z * self.sin)
+    self.n.append!(normal.y)
+    self.n.append!(normal.z * self.cos - normal.x * self.sin)
+    self.c.append!(color)
+  }
+
+  // A triangle; its corners go counter-clockwise seen from its front.
+  pub func tri!(a: Vec3, b: Vec3, c: Vec3, color: Int) -> Unit {
+    let normal = b.minus(a).cross(c.minus(a)).unit()
+    let first = self.c.size()
+    self.corner!(a, normal, color)
+    self.corner!(b, normal, color)
+    self.corner!(c, normal, color)
+    self.i.append!(first)
+    self.i.append!(first + 1)
+    self.i.append!(first + 2)
+  }
+
+  // Four corners counter-clockwise from the lower left; the lower two may be darker.
+  pub func quad!(a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Int, low: Float = 1.0) -> Unit {
+    let! normal = b.minus(a).cross(c.minus(a))
+    if normal.length() < 0.0000001 { normal = c.minus(a).cross(d.minus(a)) }
+    normal = normal.unit()
+    let first = self.c.size()
+    let dark = if low == 1.0 { color } else { tone(color, low) }
+    self.corner!(a, normal, dark)
+    self.corner!(b, normal, dark)
+    self.corner!(c, normal, color)
+    self.corner!(d, normal, color)
+    for let k in [0, 1, 2, 0, 2, 3] { self.i.append!(first + k) }
+  }
+
+  // The same seen from both sides.
+  pub func leaf!(a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Int, low: Float = 1.0) -> Unit {
+    self.quad!(a, b, c, d, color, low: low)
+    self.quad!(b, a, d, c, color, low: low)
+  }
+
+  // A box standing on height y with its middle at x, z; turned about its own middle.
+  pub func box!(x: Float, y: Float, z: Float, w: Float, h: Float, d: Float, color: Int, turn: Float = 0.0, low: Float = 0.8) -> Unit {
+    let cs = math.cos(turn)
+    let sn = math.sin(turn)
+    let hx = w / 2.0
+    let hz = d / 2.0
+    let at: (Float, Float, Float) -> Vec3 = (px, py, pz) => Vec3(x + px * cs + pz * sn, y + py, z + pz * cs - px * sn)
+    self.quad!(at(-hx, 0.0, hz), at(hx, 0.0, hz), at(hx, h, hz), at(-hx, h, hz), color, low: low)
+    self.quad!(at(hx, 0.0, -hz), at(-hx, 0.0, -hz), at(-hx, h, -hz), at(hx, h, -hz), color, low: low)
+    self.quad!(at(hx, 0.0, hz), at(hx, 0.0, -hz), at(hx, h, -hz), at(hx, h, hz), color, low: low)
+    self.quad!(at(-hx, 0.0, -hz), at(-hx, 0.0, hz), at(-hx, h, hz), at(-hx, h, -hz), color, low: low)
+    self.quad!(at(-hx, h, hz), at(hx, h, hz), at(hx, h, -hz), at(-hx, h, -hz), color)
+  }
+
+  // A roof with two slopes over a box w by d whose top is at y; its ridge runs along x.
+  pub func roof!(x: Float, y: Float, z: Float, w: Float, d: Float, h: Float, color: Int, gable: Int, over: Float = 0.06, turn: Float = 0.0) -> Unit {
+    let cs = math.cos(turn)
+    let sn = math.sin(turn)
+    let hx = w / 2.0
+    let hz = d / 2.0
+    let drop = over * h / hz
+    let at: (Float, Float, Float) -> Vec3 = (px, py, pz) => Vec3(x + px * cs + pz * sn, y + py, z + pz * cs - px * sn)
+    self.quad!(at(-hx - over, -drop, hz + over), at(hx + over, -drop, hz + over), at(hx + over, h, 0.0), at(-hx - over, h, 0.0), color, low: 0.78)
+    self.quad!(at(hx + over, -drop, -hz - over), at(-hx - over, -drop, -hz - over), at(-hx - over, h, 0.0), at(hx + over, h, 0.0), color, low: 0.78)
+    // The undersides, seen from below the eaves.
+    self.quad!(at(hx + over, -drop, hz + over), at(-hx - over, -drop, hz + over), at(-hx - over, h, 0.0), at(hx + over, h, 0.0), tone(color, 0.55))
+    self.quad!(at(-hx - over, -drop, -hz - over), at(hx + over, -drop, -hz - over), at(hx + over, h, 0.0), at(-hx - over, h, 0.0), tone(color, 0.55))
+    self.tri!(at(hx, 0.0, hz), at(hx, 0.0, -hz), at(hx, h * 0.96, 0.0), gable)
+    self.tri!(at(-hx, 0.0, -hz), at(-hx, 0.0, hz), at(-hx, h * 0.96, 0.0), gable)
+  }
+
+  // A roof of four slopes that meet in a point.
+  pub func hip!(x: Float, y: Float, z: Float, w: Float, d: Float, h: Float, color: Int, turn: Float = 0.0) -> Unit {
+    let cs = math.cos(turn)
+    let sn = math.sin(turn)
+    let hx = w / 2.0
+    let hz = d / 2.0
+    let at: (Float, Float, Float) -> Vec3 = (px, py, pz) => Vec3(x + px * cs + pz * sn, y + py, z + pz * cs - px * sn)
+    let top = at(0.0, h, 0.0)
+    let low = tone(color, 0.78)
+    self.slope!(at(-hx, 0.0, hz), at(hx, 0.0, hz), top, color, low)
+    self.slope!(at(hx, 0.0, hz), at(hx, 0.0, -hz), top, color, low)
+    self.slope!(at(hx, 0.0, -hz), at(-hx, 0.0, -hz), top, color, low)
+    self.slope!(at(-hx, 0.0, -hz), at(-hx, 0.0, hz), top, color, low)
+  }
+
+  // A triangle whose third corner is lighter.
+  func slope!(a: Vec3, b: Vec3, top: Vec3, color: Int, low: Int) -> Unit {
+    let normal = b.minus(a).cross(top.minus(a)).unit()
+    let first = self.c.size()
+    self.corner!(a, normal, low)
+    self.corner!(b, normal, low)
+    self.corner!(top, normal, color)
+    for let k in 0..3 { self.i.append!(first + k) }
+  }
+
+  // A round thing standing on height y: r0 wide below, r1 above (0.0 for a cone), with flat sides.
+  pub func round!(x: Float, y: Float, z: Float, r0: Float, r1: Float, h: Float, sides: Int, color: Int, low: Float = 0.8, lid: Int = 0) -> Unit {
+    let step = 2.0 * math.pi / sides.toFloat()
+    let dark = tone(color, low)
+    for let k in 0..sides {
+      let a = k.toFloat() * step
+      let b = a + step
+      let a0 = Vec3(x + r0 * math.sin(a), y, z + r0 * math.cos(a))
+      let b0 = Vec3(x + r0 * math.sin(b), y, z + r0 * math.cos(b))
+      let a1 = Vec3(x + r1 * math.sin(a), y + h, z + r1 * math.cos(a))
+      let b1 = Vec3(x + r1 * math.sin(b), y + h, z + r1 * math.cos(b))
+      // Sides lit a little differently round the thing, so it reads as round.
+      let face = tone(color, 0.94 + 0.12 * speck(k, sides))
+      if r1 <= 0.0001 {
+        self.slope!(a0, b0, Vec3(x, y + h, z), face, dark)
+      } else {
+        self.quad!(a0, b0, b1, a1, face, low: low)
+        self.tri!(Vec3(x, y + h, z), a1, b1, if lid == 0 { color } else { lid })
+      }
+    }
+  }
+
+  // A blob: a ball with few, uneven faces, lighter above. rx, ry, rz: its half sizes.
+  pub func blob!(x: Float, y: Float, z: Float, rx: Float, ry: Float, rz: Float, color: Int, seed: Int = 1, rough: Float = 0.22, sides: Int = 6) -> Unit {
+    let rings = 4
+    let point: (Int, Int) -> Vec3 = (j, k) => {
+      let polar = math.pi * j.toFloat() / rings.toFloat()
+      let round = 2.0 * math.pi * ((k % sides).toFloat() + 0.5 * (j % 2).toFloat()) / sides.toFloat()
+      let swell = if j == 0 || j == rings { 1.0 } else { 1.0 + rough * (speck(seed * 31 + j, k % sides) - 0.5) * 2.0 }
+      Vec3(x + rx * math.sin(polar) * math.sin(round) * swell, y + ry * math.cos(polar) * swell, z + rz * math.sin(polar) * math.cos(round) * swell)
+    }
+    for let j in 0..rings {
+      let shade = tone(color, 1.16 - 0.44 * (j.toFloat() + 0.5) / rings.toFloat())
+      for let k in 0..sides {
+        let tint = tone(shade, 0.95 + 0.1 * speck(seed + j * 7, k))
+        match {
+          when j == 0 => self.tri!(point(0, 0), point(1, k), point(1, k + 1), tint)
+          when j == rings - 1 => self.tri!(point(rings, 0), point(j, k + 1), point(j, k), tint)
+          _ => {
+            self.tri!(point(j + 1, k), point(j + 1, k + 1), point(j, k + 1), tint)
+            self.tri!(point(j + 1, k), point(j, k + 1), point(j, k), tint)
+          }
+        }
+      }
+    }
+  }
+
+  // A bar of square section from one point to another.
+  pub func beam!(a: Vec3, b: Vec3, thick: Float, color: Int) -> Unit {
+    let along = b.minus(a).unit()
+    let! side = along.cross(Vec3(0.0, 1.0, 0.0))
+    if side.length() < 0.001 { side = Vec3(1.0, 0.0, 0.0) }
+    side = side.unit().times(thick / 2.0)
+    let other = side.cross(along).unit().times(thick / 2.0)
+    let ring: (Vec3, Int) -> Vec3 = (base, k) => match k % 4 {
+      0 => base.plus(side).plus(other)
+      1 => base.plus(other).minus(side)
+      2 => base.minus(side).minus(other)
+      _ => base.minus(other).plus(side)
+    }
+    for let k in 0..4 { self.facing!(ring(a, k), ring(a, k + 1), ring(b, k + 1), ring(b, k), color, a.plus(b).times(0.5)) }
+    self.facing!(ring(a, 0), ring(a, 1), ring(a, 2), ring(a, 3), color, b)
+    self.facing!(ring(b, 0), ring(b, 1), ring(b, 2), ring(b, 3), color, a)
+  }
+
+  // Four corners in any order round, shown on the side away from a point.
+  func facing!(a: Vec3, b: Vec3, c: Vec3, d: Vec3, color: Int, inside: Vec3) -> Unit {
+    let normal = b.minus(a).cross(c.minus(a))
+    let middle = a.plus(c).times(0.5)
+    if normal.dot(middle.minus(inside)) >= 0.0 { self.quad!(a, b, c, d, color) } else { self.quad!(d, c, b, a, color) }
+  }
+
+  // A flat round plate facing up.
+  pub func plate!(x: Float, y: Float, z: Float, r: Float, sides: Int, color: Int) -> Unit {
+    let step = 2.0 * math.pi / sides.toFloat()
+    for let k in 0..sides {
+      let a = k.toFloat() * step
+      self.tri!(Vec3(x, y, z), Vec3(x + r * math.sin(a), y, z + r * math.cos(a)), Vec3(x + r * math.sin(a + step), y, z + r * math.cos(a + step)), color)
+    }
+  }
+
+  // A flat ring facing up.
+  pub func ring!(y: Float, inner: Float, outer: Float, sides: Int, color: Int) -> Unit {
+    let step = 2.0 * math.pi / sides.toFloat()
+    for let k in 0..sides {
+      let a = k.toFloat() * step
+      let b = a + step
+      self.quad!(
+        Vec3(outer * math.sin(a), y, outer * math.cos(a)), Vec3(outer * math.sin(b), y, outer * math.cos(b)),
+        Vec3(inner * math.sin(b), y, inner * math.cos(b)), Vec3(inner * math.sin(a), y, inner * math.cos(a)), color
+      )
+    }
+  }
+
+  // Little blocks round the top of a wall, as on a castle's tower.
+  pub func teeth!(x: Float, y: Float, z: Float, r: Float, count: Int, size: Float, color: Int) -> Unit {
+    for let k in 0..count {
+      let a = 2.0 * math.pi * k.toFloat() / count.toFloat()
+      self.box!(x + r * math.sin(a), y, z + r * math.cos(a), size, size * 0.9, size, color, turn: a, low: 0.9)
+    }
+  }
+}

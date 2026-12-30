@@ -1,0 +1,903 @@
+// How the settlement is shown: what goes on the graphics card once (meshes, textures,
+// crowds), what is sent again when the land changes, and the world of each frame.
+import std/grant.{Stage}
+import std/image.{Image}
+import std/math
+import std/scene.{World, Camera, Sun, Fog, Object, Thing, Many, Place, Look, Part, Mesh, MeshHandle, TextureHandle, CrowdHandle}
+import std/space.{Vec3, Quat, turnX, turnY, turnZ, still}
+import data.{kinds}
+import grid.{Land, near, xOf, zOf}
+import models
+import shape.{blend, tone}
+import sim.{Game, Bld, Man, Flag, Fx, oTree, oStone, oFlag, oBld, oCrop, oYard, oNone, dTrees, dStones, dCrops, dRoads, dGround, dBorders, dRoom, carrier, builder, worker, raider, leaver}
+
+// Where the player looks from, and what is marked on the land.
+pub struct View {
+  pub x: Float
+  pub z: Float
+  pub yaw: Float = 0.0
+  pub dist: Float = 19.0
+  pub wantX: Float
+  pub wantZ: Float
+  pub wantYaw: Float = 0.0
+  pub wantDist: Float = 19.0
+  pub hover: Int = -1               // the node under the mouse
+  pub picked: Int = -1              // the node chosen
+  pub path: Array<Int> = []         // a road being laid
+  pub marks: Bool = false           // show what fits where
+  pub time: Float = 0.0
+}
+
+impl View {
+  pub func camera(land: Land) -> Camera {
+    let rise = 0.66 + (self.dist - 7.0) / 63.0 * 0.42
+    let ground = land.walkAt(self.x, self.z)
+    let flat = math.cos(rise) * self.dist
+    let eye = Vec3(self.x + math.sin(self.yaw) * flat, ground + math.sin(rise) * self.dist, self.z + math.cos(self.yaw) * flat)
+    Camera(eye, target: Vec3(self.x, ground, self.z), fov: 0.7, near: 1.0, far: 420.0)
+  }
+
+  // A frame later: the camera glides to where it is wanted.
+  pub func after(seconds: Float) -> View {
+    let ease = math.min(1.0, seconds * 9.0)
+    View(
+      ...self, x: math.mix(self.x, self.wantX, ease), z: math.mix(self.z, self.wantZ, ease), yaw: math.mix(self.yaw, self.wantYaw, ease),
+      dist: math.mix(self.dist, self.wantDist, ease), time: self.time + seconds
+    )
+  }
+
+  // Moved over the land: right and ahead as the camera sees them.
+  pub func moved(right: Float, ahead: Float) -> View {
+    let x = self.wantX + math.cos(self.yaw) * right - math.sin(self.yaw) * ahead
+    let z = self.wantZ - math.sin(self.yaw) * right - math.cos(self.yaw) * ahead
+    View(...self, wantX: math.clamp(x, 3.0, grid.cols.toFloat() - 3.0), wantZ: math.clamp(z, 3.0, grid.rows.toFloat() * grid.rowStep - 3.0))
+  }
+
+  pub func zoomed(by: Float) -> View { View(...self, wantDist: math.clamp(self.wantDist * by, 7.0, 70.0)) }
+
+  pub func turned(by: Float) -> View { View(...self, wantYaw: self.wantYaw + by) }
+
+  pub func lookAt(n: Int) -> View { View(...self, wantX: xOf(n), wantZ: zOf(n)) }
+}
+
+// Everything on the stage, made once.
+pub struct Parts {
+  ground: MeshHandle
+  base: Mesh                    // the ground's corners; its colours change
+  detail: TextureHandle
+  sea: MeshHandle
+  foam: TextureHandle
+  soft: TextureHandle
+  roads: MeshHandle
+  blds: Array<MeshHandle>
+  frames: Array<MeshHandle>     // by a building's size, from 1
+  sites: Array<MeshHandle>
+  plinth: MeshHandle
+  sign: MeshHandle
+  chest: MeshHandle
+  beam: MeshHandle
+  cross: MeshHandle
+  wait: MeshHandle
+  sails: MeshHandle
+  trees: Array<MeshHandle>
+  treeCrowds: Array<CrowdHandle>
+  trunk: MeshHandle
+  rocks: MeshHandle
+  rockCrowd: CrowdHandle
+  corn: MeshHandle
+  cornCrowd: CrowdHandle
+  decor: Array<MeshHandle>      // tufts, flowers, bushes, reeds, pebbles
+  decorCrowds: Array<CrowdHandle>
+  border: MeshHandle
+  borderCrowds: Array<CrowdHandle>
+  rooms: Array<MeshHandle>      // by what fits, from 1
+  roomCrowds: Array<CrowdHandle>
+  gem: MeshHandle
+  gemCrowd: CrowdHandle
+  people: Array<MeshHandle>
+  leg: MeshHandle
+  tools: Array<MeshHandle>
+  goods: Array<MeshHandle>
+  pole: MeshHandle
+  cloth: MeshHandle
+  ring: MeshHandle
+  thin: MeshHandle
+  dot: MeshHandle
+  puff: MeshHandle
+}
+
+// --- pictures ---
+
+// Noise that begins again after `period`, so a picture of it can lie side by side with itself.
+func tiled(x: Float, y: Float, period: Int, seed: Int) -> Float {
+  let fx = math.floor(x)
+  let fy = math.floor(y)
+  let ix = fx.toInt()
+  let iy = fy.toInt()
+  let tx = x - fx
+  let ty = y - fy
+  let sx = tx * tx * (3.0 - 2.0 * tx)
+  let sy = ty * ty * (3.0 - 2.0 * ty)
+  let at: (Int, Int) -> Float = (px, py) => grid.chance(((px % period) + period) % period, ((py % period) + period) % period, seed)
+  math.mix(math.mix(at(ix, iy), at(ix + 1, iy), sx), math.mix(at(ix, iy + 1), at(ix + 1, iy + 1), sx), sy)
+}
+
+// Light and dark specks that the ground's colours are multiplied with.
+func detailImage() -> Image {
+  let size = 128
+  Image(size, size, Array.generate(size * size, k => {
+    let x = (k % size).toFloat()
+    let y = (k / size).toFloat()
+    let wide = tiled(x / 16.0, y / 16.0, 8, 3)
+    let fine = tiled(x / 4.0, y / 4.0, 32, 5)
+    let grit = grid.chance(k % size, k / size, 7)
+    let light = (196.0 + wide * 30.0 + fine * 20.0 + grit * 9.0).toInt().clamp(0, 255)
+    (light << 24) | (light << 16) | (light << 8) | 255
+  }))
+}
+
+// Thin white lines that drift over the water.
+func foamImage() -> Image {
+  let size = 128
+  Image(size, size, Array.generate(size * size, k => {
+    let x = (k % size).toFloat()
+    let y = (k / size).toFloat()
+    let wave = tiled(x / 16.0 + 1.7 * tiled(x / 32.0, y / 32.0, 4, 11), y / 16.0, 8, 13)
+    let ridge = 1.0 - math.abs(wave * 2.0 - 1.0)
+    let line = grid.smooth(0.9, 0.99, ridge)
+    let glint = grid.smooth(0.8, 1.0, tiled(x / 8.0, y / 8.0, 16, 17)) * 0.25
+    let alpha = (math.min(1.0, line * 0.8 + glint) * 255.0).toInt()
+    0xFFFFFF00 | alpha
+  }))
+}
+
+// A white disc that fades towards its edge.
+func softImage() -> Image {
+  let size = 32
+  Image(size, size, Array.generate(size * size, k => {
+    let dx = ((k % size).toFloat() - 15.5) / 15.5
+    let dy = ((k / size).toFloat() - 15.5) / 15.5
+    let alpha = ((1.0 - grid.smooth(0.25, 1.0, math.hypot(dx, dy))) * 255.0).toInt()
+    0xFFFFFF00 | alpha
+  }))
+}
+
+// --- the ground ---
+
+func groundColor(game: Game, n: Int) -> Int {
+  let land = game.land
+  let kind = land.kind.get(n)
+  let h = land.high.get(n)
+  let x = xOf(n)
+  let z = zOf(n)
+  let o = game.obj.get(n)
+  let patch = grid.cloudy(x / 5.0, z / 5.0, land.seed + 91)
+  let fine = grid.chance(n, 17, land.seed)
+  let base = match {
+    when kind == grid.water => blend(blend(0xCDBB86FF, 0x4B8F9AFF, grid.smooth(0.0, 0.35, -h)), 0x1E4E66FF, grid.smooth(0.3, 1.2, -h))
+    when kind == grid.sand => blend(0xE6D6A2FF, 0xD3C08AFF, patch)
+    when kind == grid.snow => blend(0xF7F9FDFF, 0xDDE6F0FF, fine)
+    when kind == grid.rock => {
+      // Strata, darker where it is steep, and the first snow towards the top.
+      let strata = grid.cloudy(x / 1.7, h * 2.4, land.seed + 37)
+      let stone = blend(blend(0xA59C8EFF, 0x7A736AFF, strata), 0x93806AFF, patch * 0.45)
+      let steep = blend(stone, 0x5D5852FF, grid.smooth(0.25, 0.9, game.slope(n)) * 0.6)
+      blend(steep, 0xEEF2F8FF, grid.smooth(3.5, 4.6, h + fine * 0.7) * 0.85)
+    }
+    when kind == grid.meadow => blend(blend(0x9CC657FF, 0x86B94CFF, patch), 0xB5CD62FF, fine * 0.35)
+    _ => blend(blend(0x79B149FF, 0x5C9A3DFF, patch), 0x8CBB4CFF, fine * 0.4)
+  }
+  match {
+    when o == oBld || o == oYard => blend(base, 0xA98B5EFF, 0.85)
+    when o == oCrop => blend(base, 0x8A6A40FF, 0.8)
+    when o == oFlag || game.road.get(n) != 0 => blend(base, 0xB89A68FF, 0.45)
+    _ => base
+  }
+}
+
+pub func groundBase(land: Land) -> Mesh {
+  let! positions: Array<Float> = []
+  let! normals: Array<Float> = []
+  let! uvs: Array<Float> = []
+  let! indices: Array<Int> = []
+  let high: (Int, Int) -> Float = (n, way) => {
+    let m = near(n, way)
+    land.high.get(if m < 0 { n } else { m })
+  }
+  for let n in 0..grid.count {
+    positions.append!(xOf(n))
+    positions.append!(land.high.get(n))
+    positions.append!(zOf(n))
+    let across = (high(n, 0) - high(n, 3)) / 2.0
+    let along = (high(n, 1) + high(n, 2) - high(n, 4) - high(n, 5)) / (4.0 * grid.rowStep)
+    let normal = Vec3(-across, 1.0, -along).unit()
+    normals.append!(normal.x)
+    normals.append!(normal.y)
+    normals.append!(normal.z)
+    uvs.append!(xOf(n) / 3.0)
+    uvs.append!(zOf(n) / 3.0)
+    let east = near(n, 0)
+    let below = near(n, 1)
+    let left = near(n, 2)
+    if below >= 0 && left >= 0 {
+      for let k in [n, left, below] { indices.append!(k) }
+    }
+    if below >= 0 && east >= 0 {
+      for let k in [n, below, east] { indices.append!(k) }
+    }
+  }
+  Mesh(positions, indices, normals: normals, uvs: uvs)
+}
+
+pub func groundMesh(game: Game, base: Mesh) -> Mesh { Mesh(...base, colors: Array.generate(grid.count, n => groundColor(game, n))) }
+
+// --- the roads: ribbons of trodden earth that follow the ground ---
+
+struct Ribbon {
+  p: Array<Float> = []
+  n: Array<Float> = []
+  c: Array<Int> = []
+  i: Array<Int> = []
+}
+
+impl Ribbon {
+  func corner!(land: Land, x: Float, z: Float, lift: Float, color: Int) -> Int {
+    let id = self.c.size()
+    self.p.append!(x)
+    self.p.append!(land.walkAt(x, z) + lift)
+    self.p.append!(z)
+    self.n.append!(0.0)
+    self.n.append!(1.0)
+    self.n.append!(0.0)
+    self.c.append!(color)
+    id
+  }
+
+  // A stretch from one node to a neighbour: its middle lies on the edge of the ground's triangles.
+  func stretch!(land: Land, a: Int, b: Int, half: Float, lift: Float, middle: Int, edge: Int) -> Unit {
+    let ax = xOf(a)
+    let az = zOf(a)
+    let bx = xOf(b)
+    let bz = zOf(b)
+    let long = math.hypot(bx - ax, bz - az)
+    if long < 0.001 { return }
+    let sx = -(bz - az) / long * half
+    let sz = (bx - ax) / long * half
+    let a0 = self.corner!(land, ax - sx, az - sz, lift, edge)
+    let a1 = self.corner!(land, ax, az, lift + 0.012, middle)
+    let a2 = self.corner!(land, ax + sx, az + sz, lift, edge)
+    let b0 = self.corner!(land, bx - sx, bz - sz, lift, edge)
+    let b1 = self.corner!(land, bx, bz, lift + 0.012, middle)
+    let b2 = self.corner!(land, bx + sx, bz + sz, lift, edge)
+    for let k in [a0, b1, b0, a0, a1, b1, a1, b2, b1, a1, a2, b2] { self.i.append!(k) }
+    // The same from below is the same from above for a walker the other way: both windings.
+    for let k in [a0, b0, b1, a0, b1, a1, a1, b1, b2, a1, b2, a2] { self.i.append!(k) }
+  }
+
+  // A round patch at a node, which joins the stretches that meet there.
+  func patch!(land: Land, n: Int, r: Float, lift: Float, middle: Int, edge: Int) -> Unit {
+    let x = xOf(n)
+    let z = zOf(n)
+    let centre = self.corner!(land, x, z, lift + 0.014, middle)
+    let! ring: Array<Int> = []
+    for let k in 0..8 {
+      let a = k.toFloat() * math.pi / 4.0
+      ring.append!(self.corner!(land, x + r * math.sin(a), z + r * math.cos(a), lift, edge))
+    }
+    for let k in 0..8 {
+      self.i.append!(centre)
+      self.i.append!(ring.get(k))
+      self.i.append!(ring.get((k + 1) % 8))
+    }
+  }
+}
+
+pub func roadsMesh(game: Game) -> Mesh {
+  let land = game.land
+  let! r = Ribbon()
+  let light = 0xD2B37CFF
+  let rim = 0xB0925FFF
+  // One corner far below, so that the mesh is never empty.
+  for let k in 0..3 { r.corner!(land, 1.0 + k.toFloat() * 0.01, 1.0, -60.0, rim) }
+  for let k in 0..3 { r.i.append!(k) }
+  for let road in game.roads {
+    if road.alive {
+      for let k in 1..road.path.size() { r.stretch!(land, road.path.get(k - 1), road.path.get(k), 0.13, 0.03, light, rim) }
+      for let k in 1..road.path.size() - 1 { r.patch!(land, road.path.get(k), 0.135, 0.03, light, rim) }
+    }
+  }
+  for let f in game.flags {
+    if f.alive { r.patch!(land, f.node, 0.2, 0.032, light, rim) }
+  }
+  for let b in game.blds {
+    if b.alive {
+      r.stretch!(land, b.node, game.flags.get(b.flag).node, 0.12, 0.031, light, rim)
+      r.patch!(land, b.node, 0.16, 0.031, light, rim)
+    }
+  }
+  Mesh(r.p, r.i, normals: r.n, colors: r.c)
+}
+
+// --- crowds ---
+
+let hidden: Place = Place(Vec3(0.0, -500.0, 0.0), size: Vec3(0.001, 0.001, 0.001))
+
+// A crowd is never sent empty.
+func some(places: Array<Place>) -> Array<Place> { if places.size() == 0 { [hidden] } else { places } }
+
+pub func treePlaces(game: Game, species: Int) -> Array<Place> {
+  let! places: Array<Place> = []
+  let land = game.land
+  let ages = [0.3, 0.5, 0.75, 1.0]
+  for let n in 0..grid.count {
+    if game.obj.get(n) == oTree && game.objv.get(n) / 10 == species {
+      let x = xOf(n) + (grid.chance(n, 21, 1) - 0.5) * 0.3
+      let z = zOf(n) + (grid.chance(n, 22, 1) - 0.5) * 0.3
+      let size = ages.get(game.objv.get(n) % 10) * (1.05 + grid.chance(n, 23, 1) * 0.45)
+      let shade = 215 + (grid.chance(n, 24, 1) * 40.0).toInt()
+      places.append!(Place(
+        Vec3(x, land.walkAt(x, z) - 0.02, z), turn: turnY(grid.chance(n, 25, 1) * 6.28), size: Vec3(size, size * (0.92 + grid.chance(n, 26, 1) * 0.2), size),
+        color: (shade << 24) | (shade << 16) | ((shade - 12) << 8) | 255
+      ))
+    }
+  }
+  some(places)
+}
+
+pub func rockPlaces(game: Game) -> Array<Place> {
+  let! places: Array<Place> = []
+  for let n in 0..grid.count {
+    if game.obj.get(n) == oStone {
+      let size = 0.6 + 0.12 * game.objv.get(n).toFloat()
+      places.append!(Place(Vec3(xOf(n), game.high(n) - 0.02, zOf(n)), turn: turnY(grid.chance(n, 27, 1) * 6.28), size: Vec3(size, size, size)))
+    }
+  }
+  some(places)
+}
+
+pub func cornPlaces(game: Game) -> Array<Place> {
+  let! places: Array<Place> = []
+  let land = game.land
+  let ages = [0.3, 0.55, 0.85, 1.0]
+  let tints = [0x7DBB4AFF, 0x9CC84EFF, 0xCFCB50FF, 0xEFC848FF]
+  for let n in 0..grid.count {
+    if game.obj.get(n) == oCrop {
+      let age = game.objv.get(n).clamp(0, 3)
+      for let k in 0..5 {
+        let a = k.toFloat() * 1.2566 + grid.chance(n, 28, 1)
+        let far = if k == 4 { 0.0 } else { 0.27 }
+        let x = xOf(n) + far * math.sin(a)
+        let z = zOf(n) + far * math.cos(a)
+        let size = ages.get(age) * (0.95 + 0.25 * grid.chance(n, 30 + k, 1))
+        places.append!(Place(Vec3(x, land.walkAt(x, z), z), turn: turnY(a * 3.0), size: Vec3(1.25, size, 1.25), color: tints.get(age)))
+      }
+    }
+  }
+  some(places)
+}
+
+// Whether small plants may stand near a node: not on roads, fields and yards.
+func wild(game: Game, n: Int) -> Bool {
+  let o = game.obj.get(n)
+  game.road.get(n) == 0 && (o == oNone || o == oTree || o == oStone)
+}
+
+// Grass, flowers, bushes, reeds and pebbles, scattered the same way every time.
+pub func decorPlaces(game: Game, which: Int) -> Array<Place> {
+  let! places: Array<Place> = []
+  let land = game.land
+  let petals = [0xFFFFFFFF, 0xFFE25AFF, 0xFF8FB0FF, 0xC58AF0FF, 0xFF6A4AFF]
+  for let n in 0..grid.count {
+    let kind = land.kind.get(n)
+    let green = kind == grid.grass || kind == grid.meadow
+    if wild(game, n) {
+      let many = match which {
+        0 => if green { 2 } else { 0 }
+        1 => if kind == grid.meadow { 2 } else { if green && grid.chance(n, 40, 1) < 0.2 { 1 } else { 0 } }
+        2 => if green && grid.chance(n, 41, 1) < 0.07 { 1 } else { 0 }
+        3 => if kind == grid.sand && grid.chance(n, 42, 1) < 0.45 { 2 } else { 0 }
+        _ => if (kind == grid.rock && grid.chance(n, 43, 1) < 0.5) || (kind == grid.sand && grid.chance(n, 44, 1) < 0.15) { 1 } else { 0 }
+      }
+      for let k in 0..many {
+        let x = xOf(n) + (grid.chance(n, 50 + k + which * 10, 2) - 0.5) * 0.9
+        let z = zOf(n) + (grid.chance(n, 60 + k + which * 10, 2) - 0.5) * 0.8
+        let size = 0.8 + grid.chance(n, 70 + k, 2) * 0.7
+        let y = land.heightAt(x, z)
+        if y > 0.03 {
+          let tint = if which == 1 { petals.get(grid.hash(n, k, 3) % petals.size()) } else { 0xFFFFFFFF }
+          places.append!(Place(Vec3(x, y - 0.01, z), turn: turnY(grid.chance(n, 80 + k, 2) * 6.28), size: Vec3(size, size, size), color: tint))
+        }
+      }
+    }
+  }
+  some(places)
+}
+
+pub func borderPlaces(game: Game, owner: Int) -> Array<Place> {
+  let! places: Array<Place> = []
+  let tint = if owner == game.me { 0x3D82F0FF } else { 0xE0483AFF }
+  for let n in 0..grid.count {
+    if game.owner.get(n) == owner && game.land.kind.get(n) != grid.water {
+      let! edge = false
+      for let w in 0..6 {
+        let m = near(n, w)
+        if m >= 0 && game.owner.get(m) != owner { edge = true }
+      }
+      if edge { places.append!(Place(Vec3(xOf(n), game.high(n), zOf(n)), size: Vec3(1.0, 1.0, 1.0), color: tint)) }
+    }
+  }
+  some(places)
+}
+
+pub func roomPlaces(game: Game, room: Int) -> Array<Place> {
+  let! places: Array<Place> = []
+  for let n in 0..grid.count {
+    if game.owner.get(n) == game.me && game.obj.get(n) == oNone && game.roomAt(n) == room {
+      places.append!(Place(Vec3(xOf(n), game.high(n) + 0.1, zOf(n)), size: Vec3(1.25, 1.25, 1.25)))
+    }
+  }
+  some(places)
+}
+
+let oreTints: Array<Int> = [0x2B2B33FF, 0xC06A40FF, 0xF2C63CFF, 0xD8D4CAFF]
+
+pub func gemPlaces(game: Game) -> Array<Place> {
+  let! places: Array<Place> = []
+  for let n in 0..grid.count {
+    let lode = game.land.ore.get(n)
+    if lode >= 0 && game.obj.get(n) == oNone {
+      let size = 0.7 + (lode % 100).toFloat() * 0.04
+      places.append!(Place(Vec3(xOf(n) + 0.22, game.high(n) + 0.05, zOf(n) - 0.1), size: Vec3(size, size, size), color: oreTints.get((lode / 100).clamp(0, 3))))
+    }
+  }
+  some(places)
+}
+
+// --- the stage ---
+
+async func meshes(stage: Stage, made: Array<Mesh>) -> Result<Array<MeshHandle>, String> {
+  let! handles: Array<MeshHandle> = []
+  for let m in made { handles.append!((await stage.mesh(m))?) }
+  Ok(handles)
+}
+
+async func crowds(stage: Stage, made: Array<Array<Place>>) -> Result<Array<CrowdHandle>, String> {
+  let! handles: Array<CrowdHandle> = []
+  for let places in made { handles.append!((await stage.crowd(places))?) }
+  Ok(handles)
+}
+
+// The clothes of each trade: tunic, kind of hat, its colour.
+pub func peopleMeshes() -> Array<Mesh> {
+  [
+    models.personMesh(0xC9A26BFF, 0, 0x6B4A2BFF),                 // 0 a carrier
+    models.personMesh(0x6F87A8FF, 1, 0xE8C23CFF),                 // 1 a builder
+    models.personMesh(0x8A5A32FF, 2, 0x3F7A3AFF),                 // 2 a woodcutter
+    models.personMesh(0x3F6E3AFF, 4, 0x2E4F2AFF),                 // 3 a forester
+    models.personMesh(0x8E8A84FF, 4, 0x5A5650FF),                 // 4 a stonemason
+    models.personMesh(0x3F78B0FF, 1, 0xE0CC7AFF),                 // 5 a fisher
+    models.personMesh(0xD9C48AFF, 1, 0xD2B95AFF),                 // 6 a farmer
+    models.personMesh(0xF2EEE2FF, 4, 0xFFFFFFFF),                 // 7 a miller, a baker
+    models.personMesh(0x5A4A40FF, 0, 0x2A2320FF),                 // 8 a smith, a brewer
+    models.personMesh(0x4A4A52FF, 3, 0xE8C23CFF),                 // 9 a miner
+    models.personMesh(0x2F6FC9FF, 3, 0xAEB6C2FF, armed: 0x2F6FC9FF),   // 10 a soldier
+    models.personMesh(0x8A2A24FF, 3, 0x3A3A42FF, armed: 0x8A2A24FF)    // 11 an enemy's soldier
+  ]
+}
+
+// Which clothes a worker of a building wears.
+func clothes(kind: Int) -> Int {
+  match {
+    when kind == data.woodcutter || kind == data.sawmill => 2
+    when kind == data.forester => 3
+    when kind == data.quarry => 4
+    when kind == data.fisher => 5
+    when kind == data.farm => 6
+    when kind == data.mill || kind == data.bakery || kind == data.well => 7
+    when data.isMine(kind) => 9
+    when kind < 0 => 0
+    _ => 8
+  }
+}
+
+pub async func setup(stage: Stage, game: Game) -> Result<Parts, String> {
+  let base = groundBase(game.land)
+  let! sea = scene.plane(520.0, 520.0)
+  sea = Mesh(...sea, uvs: sea.uvs.map(u => u * 70.0))
+  Ok(Parts(
+    ground: (await stage.mesh(groundMesh(game, base)))?,
+    base: base,
+    detail: (await stage.texture(detailImage(), repeat: true))?,
+    sea: (await stage.mesh(sea))?,
+    foam: (await stage.texture(foamImage(), repeat: true))?,
+    soft: (await stage.texture(softImage()))?,
+    roads: (await stage.mesh(roadsMesh(game)))?,
+    blds: (await meshes(stage, Array.generate(data.kindCount, k => models.buildingMesh(k))))?,
+    frames: (await meshes(stage, Array.generate(4, k => models.frameMesh(k + 1))))?,
+    sites: (await meshes(stage, Array.generate(4, k => models.siteMesh(k + 1))))?,
+    plinth: (await stage.mesh(scene.box(1.0, 1.0, 1.0)))?,
+    sign: (await stage.mesh(models.signMesh()))?,
+    chest: (await stage.mesh(models.chestMesh()))?,
+    beam: (await stage.mesh(models.beamMesh()))?,
+    cross: (await stage.mesh(models.crossMesh()))?,
+    wait: (await stage.mesh(models.waitMesh()))?,
+    sails: (await stage.mesh(models.sailsMesh()))?,
+    trees: (await meshes(stage, Array.generate(3, k => models.treeMesh(k))))?,
+    treeCrowds: (await crowds(stage, Array.generate(3, k => treePlaces(game, k))))?,
+    trunk: (await stage.mesh(models.trunkMesh()))?,
+    rocks: (await stage.mesh(models.rocksMesh()))?,
+    rockCrowd: (await stage.crowd(rockPlaces(game)))?,
+    corn: (await stage.mesh(models.cornMesh()))?,
+    cornCrowd: (await stage.crowd(cornPlaces(game)))?,
+    decor: (await meshes(stage, [models.tuftMesh(), models.flowerMesh(), models.bushMesh(), models.reedMesh(), models.pebbleMesh()]))?,
+    decorCrowds: (await crowds(stage, Array.generate(5, k => decorPlaces(game, k))))?,
+    border: (await stage.mesh(models.borderMesh()))?,
+    borderCrowds: (await crowds(stage, [borderPlaces(game, 1), borderPlaces(game, 2)]))?,
+    rooms: (await meshes(stage, Array.generate(5, k => models.roomMesh(k + 1))))?,
+    roomCrowds: (await crowds(stage, Array.generate(5, k => roomPlaces(game, k + 1))))?,
+    gem: (await stage.mesh(models.gemMesh()))?,
+    gemCrowd: (await stage.crowd(gemPlaces(game)))?,
+    people: (await meshes(stage, peopleMeshes()))?,
+    leg: (await stage.mesh(models.legMesh()))?,
+    tools: (await meshes(stage, Array.generate(5, k => models.toolMesh(k))))?,
+    goods: (await meshes(stage, Array.generate(data.goodCount, k => models.goodMesh(k))))?,
+    pole: (await stage.mesh(models.poleMesh()))?,
+    cloth: (await stage.mesh(models.clothMesh()))?,
+    ring: (await stage.mesh(models.ringMesh(0.4, 0.52)))?,
+    thin: (await stage.mesh(models.ringMesh(0.36, 0.42)))?,
+    dot: (await stage.mesh(models.dotMesh()))?,
+    puff: (await stage.mesh(models.puffMesh()))?
+  ))
+}
+
+// Sends again what the game says has changed. marks: the marks of what fits where are in sight.
+pub async func sync(stage: Stage, p: Parts, game: Game, dirty: Int, marks: Bool) -> Result<Unit, String> {
+  if dirty & dGround != 0 { (await stage.setMesh(p.ground, groundMesh(game, p.base)))? }
+  if dirty & dRoads != 0 { (await stage.setMesh(p.roads, roadsMesh(game)))? }
+  if dirty & dTrees != 0 {
+    for let k in 0..3 { (await stage.setCrowd(p.treeCrowds.get(k), treePlaces(game, k)))? }
+  }
+  if dirty & dStones != 0 { (await stage.setCrowd(p.rockCrowd, rockPlaces(game)))? }
+  if dirty & dCrops != 0 { (await stage.setCrowd(p.cornCrowd, cornPlaces(game)))? }
+  if dirty & (dRoads | dGround) != 0 {
+    for let k in 0..5 { (await stage.setCrowd(p.decorCrowds.get(k), decorPlaces(game, k)))? }
+  }
+  if dirty & dBorders != 0 {
+    for let k in 0..2 { (await stage.setCrowd(p.borderCrowds.get(k), borderPlaces(game, k + 1)))? }
+  }
+  if marks && dirty & dRoom != 0 {
+    for let k in 0..5 { (await stage.setCrowd(p.roomCrowds.get(k), roomPlaces(game, k + 1)))? }
+    (await stage.setCrowd(p.gemCrowd, gemPlaces(game)))?
+  }
+  Ok(())
+}
+
+// --- a frame ---
+
+let plain: Look = Look()
+let shiny: Look = Look(shine: 0.35)
+let glowing: Look = Look(unlit: true)
+
+func tinted(color: Int, alpha: Float) -> Int { (color & 0xFFFFFF00) | (math.clamp(alpha, 0.0, 1.0) * 255.0).toInt() }
+
+// The height a building stands at: no corner of it hangs in the air.
+func footing(game: Game, b: Bld) -> Float {
+  let! low = game.high(b.node)
+  if kinds.get(b.kind).size == 3 {
+    for let w in [3, 4, 5] {
+      let m = near(b.node, w)
+      if m >= 0 { low = math.min(low, game.high(m)) }
+    }
+  }
+  math.max(low, 0.02)
+}
+
+struct Frame {
+  things: Array<Object> = []
+  smoke: Look
+}
+
+impl Frame {
+  func add!(mesh: MeshHandle, place: Place, look: Look) -> Unit { self.things.append!(Thing(mesh, place, look)) }
+
+  // Smoke from a point: puffs that rise, drift, grow and fade, each where the time puts it.
+  func plume!(p: Parts, from: Vec3, time: Float, seed: Int, strong: Float) -> Unit {
+    for let k in 0..5 {
+      let t = math.rem(time * 0.22 + k.toFloat() / 5.0 + (seed % 17).toFloat() / 17.0, 1.0)
+      let at = from.plus(Vec3(0.28 * t * t + 0.03 * math.sin(time * 1.3 + k.toFloat() * 2.0), 0.75 * t, 0.06 * t))
+      let size = (0.05 + 0.13 * t) * strong
+      let light = 150 + (70.0 * t).toInt()
+      let color = (light << 24) | (light << 16) | (light << 8) | (math.sin(t * math.pi) * 150.0 * math.min(1.0, strong)).toInt().clamp(0, 255)
+      self.add!(p.puff, Place(at, size: Vec3(size, size, size), color: color), self.smoke)
+    }
+  }
+
+  func building!(p: Parts, game: Game, id: Int, view: View) -> Unit {
+    let b = game.blds.get(id)
+    let about = kinds.get(b.kind)
+    let y = footing(game, b)
+    let at = Vec3(xOf(b.node), y, zOf(b.node))
+    let tint = if b.owner != game.me { 0xA890A8FF } else { 0xFFFFFFFF }
+    let plot = models.plotOf(about.size)
+    let drop = game.slope(b.node) + 0.12
+    self.add!(p.plinth, Place(Vec3(at.x + plot.x, y - drop / 2.0 + 0.012, at.z + plot.z), size: Vec3(plot.w + 0.1, drop, plot.d + 0.1), color: if game.land.kind.get(b.node) == grid.rock { 0x857E74FF } else { 0xA98B5EFF }), plain)
+    if !b.done {
+      let part = game.built(b)
+      self.add!(p.sites.get(about.size - 1), Place(at), plain)
+      self.add!(p.frames.get(about.size - 1), Place(at, size: Vec3(1.0, math.clamp(part * 2.5, 0.04, 1.0), 1.0)), plain)
+      if part > 0.4 { self.add!(p.blds.get(b.kind), Place(at, size: Vec3(1.0, math.clamp((part - 0.4) / 0.6, 0.03, 1.0), 1.0)), plain) }
+      return
+    }
+    self.add!(p.blds.get(b.kind), Place(at, color: tint), plain)
+    if b.kind == data.mill {
+      let spin = if b.working { view.time * 1.6 } else { 0.5 }
+      self.add!(p.sails, Place(at.plus(models.sailSpot), turn: turnZ(spin)), plain)
+    }
+    // The signpost in front, left of the door, with what is made here on it.
+    if b.owner == game.me && (about.makes >= 0 || b.kind == data.forester) && !data.isStore(b.kind) {
+      let post = Vec3(at.x + plot.x - plot.w / 2.0 + 0.04, y, at.z + plot.z + plot.d / 2.0 + 0.06)
+      let turn = turnY(view.time * 0.7 + id.toFloat())
+      self.add!(p.sign, Place(post), plain)
+      if b.kind == data.forester {
+        self.add!(p.trees.get(0), Place(post.plus(Vec3(0.0, 0.345, 0.0)), turn: turn, size: Vec3(0.32, 0.32, 0.32)), plain)
+      } else {
+        self.add!(p.goods.get(about.makes), Place(post.plus(Vec3(0.0, 0.35, 0.0)), turn: turn, size: Vec3(2.3, 2.3, 2.3)), plain)
+      }
+    }
+    // Nothing left to work on (a lode dug out, no trees, no stone, no water): a cross over the roof.
+    if b.owner == game.me && b.note == 1 {
+      let size = math.clamp(view.dist / 16.0, 1.0, 2.4)
+      let rise = (if about.size == 3 { 1.0 } else { 0.78 }) + 0.14 * size + 0.04 * math.sin(view.time * 3.0 + id.toFloat())
+      self.add!(p.cross, Place(Vec3(at.x + plot.x, y + rise, at.z + plot.z), size: Vec3(size, size, size)), Look(unlit: true, faceCamera: true, bothSides: true))
+    }
+    // It waits for goods: an exclamation mark over the roof, and beside it what is missing.
+    if b.owner == game.me && b.note == 2 && about.needs.size() > 0 {
+      let size = math.clamp(view.dist / 16.0, 1.0, 2.4)
+      let rise = (if about.size == 3 { 1.0 } else { 0.78 }) + 0.14 * size + 0.04 * math.sin(view.time * 3.0 + id.toFloat())
+      let over = Vec3(at.x + plot.x, y + rise, at.z + plot.z)
+      let lacking = about.needs.filter(k => b.stock.get(k) == 0)
+      let what = if lacking.size() > 0 { lacking.get(0) } else { about.needs.get(0) }
+      let aside = Vec3(math.cos(view.yaw), 0.0, 0.0 - math.sin(view.yaw)).times(0.17 * size)
+      self.add!(p.wait, Place(over.minus(aside), size: Vec3(size, size, size)), Look(unlit: true, faceCamera: true, bothSides: true))
+      self.add!(p.goods.get(what), Place(over.plus(aside).plus(Vec3(0.0, -0.09 * size, 0.0)), turn: turnY(view.time * 1.2), size: Vec3(2.4 * size, 2.4 * size, 2.4 * size)), plain)
+    }
+    let spot = models.bannerSpot(b.kind)
+    if spot.y > 0.0 && (!game.plays(b.owner) || b.soldiers.size() > 0 || b.kind == data.castle) {
+      let wave = turnY(0.5 + 0.35 * math.sin(view.time * 2.3 + id.toFloat()))
+      let top = at.plus(spot)
+      self.add!(p.pole, Place(top.plus(Vec3(0.0, -0.3, 0.0)), size: Vec3(1.0, 0.7, 1.0)), plain)
+      self.add!(p.cloth, Place(top.plus(Vec3(0.0, -0.44, 0.0)), turn: wave, size: Vec3(1.7, 1.2, 1.7), color: if b.owner != game.me { 0xD03A30FF } else { 0x3478E8FF }), plain)
+    }
+    if about.smoke && (b.working || b.kind == data.castle) { self.plume!(p, at.plus(models.smokeSpot(b.kind)), view.time, id * 7, if b.kind == data.smelter { 1.5 } else { 1.0 }) }
+    if b.duel >= 0 {
+      // Who came out to meet a raider stands in front of the door.
+      let flag = game.flags.get(b.flag).node
+      let x = math.mix(xOf(b.node), xOf(flag), 0.42)
+      let z = math.mix(zOf(b.node), zOf(flag), 0.42)
+      let lunge = 0.05 * math.max(0.0, math.sin(view.time * 9.0 + 2.0))
+      let face = math.atan2(xOf(flag) - x, zOf(flag) - z)
+      self.person!(p, game, Vec3(x + math.sin(face) * lunge, 0.0, z + math.cos(face) * lunge), face, if b.owner != game.me { 11 } else { 10 }, 0.0, -1, -1, 0.0)
+    }
+  }
+
+  // A settler: his body, his two legs, what he carries and the tool in his hand.
+  func person!(p: Parts, game: Game, at: Vec3, face: Float, look: Int, stride: Float, carry: Int, tool: Int, swing: Float) -> Unit {
+    let size = 1.3
+    let turn = turnY(face)
+    let step = math.sin(stride * 30.0)
+    let y = game.land.walkAt(at.x, at.z) + math.abs(step) * 0.012 + at.y
+    let hip = 0.085 * size
+    self.add!(p.people.get(look), Place(Vec3(at.x, y, at.z), turn: turn, size: Vec3(size, size, size)), plain)
+    for let side in [-1.0, 1.0] {
+      let off = turn.of(Vec3(side * 0.021 * size, 0.0, 0.0))
+      self.add!(p.leg, Place(Vec3(at.x + off.x, y + hip, at.z + off.z), turn: turn.times(turnX(side * step * 0.75)), size: Vec3(size, size, size)), plain)
+    }
+    if carry >= 0 { self.add!(p.goods.get(carry), Place(Vec3(at.x, y + 0.275 * size, at.z), turn: turn, size: Vec3(1.15, 1.15, 1.15)), plain) }
+    if tool >= 0 {
+      let hand = turn.of(Vec3(0.06 * size, 0.1 * size, 0.035 * size))
+      self.add!(p.tools.get(tool), Place(Vec3(at.x + hand.x, y + hand.y, at.z + hand.z), turn: turn.times(turnX(swing)), size: Vec3(size, size, size)), shiny)
+    }
+  }
+
+  func man!(p: Parts, game: Game, m: Man, view: View) -> Unit {
+    let! look = match m.role {
+      carrier => 0
+      builder => 1
+      worker => clothes(m.look)
+      _ => if m.rank >= 0 { if m.side != game.me { 11 } else { 10 } } else { 0 }
+    }
+    let! at = Vec3(m.x, 0.0, m.z)
+    let! face = m.face
+    let! tool = -1
+    let! swing = 0.0
+    let chop = math.max(0.0, math.sin(view.time * 7.0 + m.x * 3.0)) * 1.3 - 0.3
+    match {
+      when m.role == builder && m.state == 1 => {
+        // At work beside the site, hammering while something is being built in.
+        let b = game.blds.get(m.home)
+        at = Vec3(m.x + 0.34, 0.0, m.z + 0.2)
+        face = -2.2
+        if b.busy > 0.0 {
+          tool = 2
+          swing = chop
+        }
+      }
+      when m.role == worker && m.state == 3 => {
+        tool = match clothes(m.look) {
+          2 => 0
+          4 => 1
+          5 => 3
+          6 => 4
+          _ => -1
+        }
+        swing = if tool == 3 { 0.15 * math.sin(view.time * 1.5) } else { chop }
+      }
+      when m.role == raider && m.state == 2 => {
+        let lunge = 0.05 * math.max(0.0, math.sin(view.time * 9.0))
+        at = Vec3(m.x + math.sin(face) * lunge, 0.0, m.z + math.cos(face) * lunge)
+      }
+      when m.role == leaver && m.rank < 0 => { look = if m.look > 0 { clothes(m.look) } else { 0 } }
+      _ => {}
+    }
+    self.person!(p, game, at, face, look, if m.walking { m.stride } else { 0.0 }, m.carry, tool, swing)
+  }
+
+  func flag!(p: Parts, game: Game, id: Int, f: Flag, view: View) -> Unit {
+    let at = Vec3(xOf(f.node), game.land.walkAt(xOf(f.node), zOf(f.node)), zOf(f.node))
+    self.add!(p.pole, Place(at), plain)
+    let wave = turnY(0.6 + 0.4 * math.sin(view.time * 2.6 + id.toFloat() * 1.7))
+    self.add!(p.cloth, Place(at, turn: wave, color: if f.owner != game.me { 0xD03A30FF } else { 0x3478E8FF }), plain)
+    let shown = f.goods.size().min(8)
+    for let k in 0..shown {
+      let good = game.goods.get(f.goods.get(k))
+      let a = 0.9 + k.toFloat() * 0.785
+      let far = 0.17
+      let x = at.x + far * math.sin(a)
+      let z = at.z + far * math.cos(a)
+      self.add!(p.goods.get(good.kind.clamp(0, data.goodCount - 1)), Place(Vec3(x, game.land.walkAt(x, z) + 0.035, z), turn: turnY(a + 0.6)), plain)
+    }
+  }
+
+  func effect!(p: Parts, game: Game, f: Fx) -> Unit {
+    let y = game.land.walkAt(f.x, f.z)
+    match f.kind {
+      0 => {
+        let fall = math.min(1.0, f.age / 0.9)
+        let gone = grid.smooth(1.5, 2.2, f.age)
+        let size = 1.3 * (1.0 - gone)
+        self.add!(p.trunk, Place(Vec3(f.x, y, f.z), turn: turnY((f.x * 7.0) % 6.28).times(turnZ(fall * fall * 1.5)), size: Vec3(size, size, size)), plain)
+      }
+      1 => {
+        let t = math.min(1.0, f.age / 0.9)
+        if t < 1.0 {
+          for let k in 0..6 {
+            let a = k.toFloat() * 1.047
+            let size = 0.1 + 0.16 * t
+            self.add!(p.puff, Place(Vec3(f.x + math.sin(a) * 0.3 * t, y + 0.12 + 0.3 * t, f.z + math.cos(a) * 0.3 * t), size: Vec3(size, size, size), color: tinted(0xE8E0D0FF, 0.7 * (1.0 - t))), self.smoke)
+          }
+        }
+      }
+      _ => {
+        let t = math.min(1.0, f.age / 0.4)
+        if t < 1.0 {
+          for let k in 0..4 {
+            let a = k.toFloat() * 1.57 + f.x * 5.0
+            self.add!(p.puff, Place(Vec3(f.x + math.sin(a) * 0.16 * t, y + 0.26 + 0.12 * t - 0.2 * t * t, f.z + math.cos(a) * 0.16 * t), size: Vec3(0.035, 0.035, 0.035), color: tinted(0xFFE27AFF, 1.0 - t)), self.smoke)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub func worldOf(game: Game, p: Parts, view: View) -> World {
+  let camera = view.camera(game.land)
+  let middle = Vec3(grid.cols.toFloat() / 2.0, 0.0, grid.rows.toFloat() * grid.rowStep / 2.0)
+  let! f = Frame(smoke: Look(texture: Some(p.soft), seeThrough: true, faceCamera: true, unlit: true))
+  f.add!(p.ground, Place(Vec3(0.0, 0.0, 0.0)), Look(texture: Some(p.detail)))
+  f.add!(p.roads, Place(Vec3(0.0, 0.0, 0.0)), plain)
+  for let k in 0..3 { f.things.append!(Many(p.trees.get(k), p.treeCrowds.get(k), plain)) }
+  f.things.append!(Many(p.rocks, p.rockCrowd, plain))
+  f.things.append!(Many(p.corn, p.cornCrowd, plain))
+  for let k in 0..5 { f.things.append!(Many(p.decor.get(k), p.decorCrowds.get(k), plain)) }
+  for let k in 0..2 { f.things.append!(Many(p.border, p.borderCrowds.get(k), plain)) }
+  if view.marks {
+    for let k in 0..5 { f.things.append!(Many(p.rooms.get(k), p.roomCrowds.get(k), glowing)) }
+    f.things.append!(Many(p.gem, p.gemCrowd, Look(shine: 0.9)))
+  }
+  for let id in 0..game.blds.size() {
+    if game.blds.get(id).alive { f.building!(p, game, id, view) }
+  }
+  for let id in 0..game.flags.size() {
+    let flag = game.flags.get(id)
+    if flag.alive { f.flag!(p, game, id, flag, view) }
+  }
+  for let m in game.men {
+    if m.alive && !m.inside { f.man!(p, game, m, view) }
+  }
+  for let fx in game.fx { f.effect!(p, game, fx) }
+  // The treasures nobody has found yet, each under its column of light.
+  for let k in 0..game.hoards.size() {
+    let n = game.hoards.get(k)
+    let y = game.land.walkAt(xOf(n), zOf(n))
+    let bob = 0.03 * math.sin(view.time * 2.0 + k.toFloat())
+    f.add!(p.chest, Place(Vec3(xOf(n), y - 0.04 + bob, zOf(n)), turn: turnY(k.toFloat() * 1.3), size: Vec3(1.3, 1.3, 1.3)), plain)
+    let glow = 0.22 + 0.12 * math.sin(view.time * 2.6 + k.toFloat() * 2.1)
+    f.add!(p.beam, Place(Vec3(xOf(n), y, zOf(n)), color: tinted(0xFFD86AFF, glow)), Look(unlit: true, seeThrough: true, bothSides: true))
+  }
+  // What the mouse is over, what is chosen, and the road being laid.
+  let pulse = 1.0 + 0.08 * math.sin(view.time * 5.0)
+  if view.hover >= 0 && view.hover != view.picked {
+    f.add!(p.thin, Place(markAt(game, view.hover, 0.09), turn: lying(game, view.hover), color: 0xFFFFFFD0), glowing)
+  }
+  if view.picked >= 0 {
+    f.add!(p.ring, Place(markAt(game, view.picked, 0.1), turn: lying(game, view.picked), size: Vec3(pulse, 1.0, pulse), color: 0xFFD83AFF), glowing)
+  }
+  for let k in 0..view.path.size() {
+    let n = view.path.get(k)
+    let last = k == view.path.size() - 1
+    let size = if last { 1.5 + 0.2 * math.sin(view.time * 6.0) } else { 0.8 }
+    f.add!(p.dot, Place(Vec3(xOf(n), game.land.walkAt(xOf(n), zOf(n)) + 0.1, zOf(n)), size: Vec3(size, 1.0, size), color: if last { 0xFFD83AFF } else { 0xFFF2B0FF }), glowing)
+  }
+  // The sea, and the foam drifting over it.
+  f.add!(p.sea, Place(Vec3(middle.x, -6.0, middle.z)), Look(color: 0x1E4E66FF, unlit: true))
+  f.add!(p.sea, Place(Vec3(middle.x, grid.sea, middle.z)), Look(color: 0x2F8FBFB4, seeThrough: true, shine: 0.9))
+  f.add!(p.sea, Place(Vec3(middle.x, grid.sea + 0.012, middle.z)), Look(color: 0xFFFFFF66, texture: Some(p.foam), seeThrough: true, unlit: true, part: Part(u: math.rem(view.time * 0.012, 1.0), v: math.rem(view.time * 0.007, 1.0))))
+  let sky = 0xA6D3EFFF
+  World(
+    camera, things: f.things,
+    sun: Some(Sun(toward: Vec3(-0.55, -1.0, -0.42), color: 0xFFF0D2FF, shadows: true, reach: view.dist * 1.7 + 14.0)),
+    ambient: 0x74849CFF, background: sky, fog: Some(Fog(sky, view.dist + 45.0, view.dist + 190.0))
+  )
+}
+
+// The node under a point of the picture; -1 for the sky.
+pub func nodeUnder(game: Game, view: View, x: Float, y: Float, width: Float, height: Float, snap: Bool = false) -> Int {
+  if width <= 0.0 || height <= 0.0 { return -1 }
+  let ray = view.camera(game.land).rayAt(x, y, width, height)
+  let! far = 0.0
+  let! step = 0.25
+  let! found = false
+  while far < 300.0 && !found {
+    let at = ray.at(far + step)
+    if at.y <= game.land.walkAt(at.x, at.z) {
+      if step < 0.02 { found = true } else { step = step / 2.0 }
+    } else {
+      far += step
+    }
+  }
+  if !found { return -1 }
+  let at = ray.at(far)
+  if at.x < 0.0 || at.z < 0.0 || at.x > grid.cols.toFloat() || at.z > grid.rows.toFloat() * grid.rowStep { return -1 }
+  let n = grid.nodeAt(at.x, at.z)
+  let kind = game.land.kind.get(n)
+  if !snap || (kind != grid.rock && kind != grid.snow) || game.obj.get(n) != oNone || game.road.get(n) != 0 || game.roomAt(n) > 0 { return n }
+  // On a mountain few nodes take anything: the nearest one that does is meant.
+  let! best = n
+  let! least = 1.7
+  for let m in game.around(n, 2.1) {
+    let away = math.hypot(xOf(m) - at.x, zOf(m) - at.z)
+    if away < least && game.owner.get(m) == game.me && game.obj.get(m) == oNone && game.roomAt(m) > 0 {
+      best = m
+      least = away
+    }
+  }
+  best
+}
+
+// The turn that lays a flat mark on the ground at a node, and how far it is lifted off it.
+func lying(game: Game, n: Int) -> Quat {
+  let high: (Int) -> Float = way => {
+    let m = near(n, way)
+    math.max(game.high(if m < 0 { n } else { m }), grid.sea)
+  }
+  let across = (high(0) - high(3)) / 2.0
+  let along = (high(1) + high(2) - high(4) - high(5)) / (4.0 * grid.rowStep)
+  let normal = Vec3(-across, 1.0, -along).unit()
+  let axis = Vec3(0.0, 1.0, 0.0).cross(normal)
+  if axis.length() < 0.0001 { space.still } else { space.turn(axis.unit(), math.acos(math.clamp(normal.y, -1.0, 1.0))) }
+}
+
+func markAt(game: Game, n: Int, lift: Float) -> Vec3 {
+  Vec3(xOf(n), game.land.walkAt(xOf(n), zOf(n)), zOf(n)).plus(lying(game, n).of(Vec3(0.0, lift, 0.0)))
+}

@@ -1,0 +1,263 @@
+// The map: a lattice of nodes in rows, every other row moved half a step, so each node has
+// six neighbours and the ground between them is triangles. Heights, kinds of ground and what
+// lies under the mountains are made here from a seed.
+import std/math
+
+pub let cols = 80
+pub let rows = 92
+pub let count = 7360              // cols * rows
+pub let rowStep = 0.866
+pub let sea = 0.0
+
+// Kinds of ground.
+pub let water = 0
+pub let sand = 1
+pub let grass = 2
+pub let meadow = 3
+pub let rock = 4
+pub let snow = 5
+
+pub func nodeOf(x: Int, y: Int) -> Int { y * cols + x }
+
+pub func colOf(n: Int) -> Int { n % cols }
+
+pub func rowOf(n: Int) -> Int { n / cols }
+
+pub func xOf(n: Int) -> Float { (n % cols).toFloat() + (if (n / cols) % 2 == 1 { 0.5 } else { 0.0 }) }
+
+pub func zOf(n: Int) -> Float { (n / cols).toFloat() * rowStep }
+
+// The neighbour of a node in a direction: 0 east, 1 south-east, 2 south-west, 3 west,
+// 4 north-west, 5 north-east; -1 beyond the map.
+pub func near(n: Int, way: Int) -> Int {
+  let x = n % cols
+  let y = n / cols
+  let odd = y % 2
+  let! nx = x
+  let! ny = y
+  match way {
+    0 => { nx = x + 1 }
+    1 => {
+      nx = x + odd
+      ny = y + 1
+    }
+    2 => {
+      nx = x + odd - 1
+      ny = y + 1
+    }
+    3 => { nx = x - 1 }
+    4 => {
+      nx = x + odd - 1
+      ny = y - 1
+    }
+    _ => {
+      nx = x + odd
+      ny = y - 1
+    }
+  }
+  if nx < 0 || ny < 0 || nx >= cols || ny >= rows { -1 } else { ny * cols + nx }
+}
+
+// Which way leads from a node to a neighbour; -1 when they are not neighbours.
+pub func wayTo(from: Int, to: Int) -> Int {
+  for let w in 0..6 {
+    if near(from, w) == to { return w }
+  }
+  -1
+}
+
+pub func distance(a: Int, b: Int) -> Float { math.hypot(xOf(a) - xOf(b), zOf(a) - zOf(b)) }
+
+// The node nearest to a place of the world.
+pub func nodeAt(x: Float, z: Float) -> Int {
+  let row = math.round(z / rowStep).toInt().clamp(0, rows - 1)
+  let! best = -1
+  let! bestGap = 1000000.0
+  for let dy in 0..3 {
+    let y = row + dy - 1
+    if y >= 0 && y < rows {
+      let off = if y % 2 == 1 { 0.5 } else { 0.0 }
+      let col = math.round(x - off).toInt().clamp(0, cols - 1)
+      let gap = math.hypot(col.toFloat() + off - x, y.toFloat() * rowStep - z)
+      if gap < bestGap {
+        bestGap = gap
+        best = y * cols + col
+      }
+    }
+  }
+  best
+}
+
+// --- numbers that look random and are the same every time ---
+
+pub func mixed(a: Int) -> Int {
+  let! h = a & 0xFFFFFFFF
+  h = ((h ^ (h >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
+  h = ((h ^ (h >> 12)) * 0x297A2D39) & 0xFFFFFFFF
+  (h ^ (h >> 15)) & 0xFFFFFFFF
+}
+
+pub func hash(x: Int, y: Int, seed: Int) -> Int { mixed(x * 73856093 + y * 19349663 + seed * 83492791 + 1013904223) }
+
+// From 0.0 up to 1.0.
+pub func chance(x: Int, y: Int, seed: Int) -> Float { (hash(x, y, seed) & 0xFFFFFF).toFloat() / 16777216.0 }
+
+// Smooth noise from 0.0 to 1.0.
+pub func noise(x: Float, y: Float, seed: Int) -> Float {
+  let fx = math.floor(x)
+  let fy = math.floor(y)
+  let ix = fx.toInt()
+  let iy = fy.toInt()
+  let tx = x - fx
+  let ty = y - fy
+  let sx = tx * tx * (3.0 - 2.0 * tx)
+  let sy = ty * ty * (3.0 - 2.0 * ty)
+  let a = chance(ix, iy, seed)
+  let b = chance(ix + 1, iy, seed)
+  let c = chance(ix, iy + 1, seed)
+  let d = chance(ix + 1, iy + 1, seed)
+  math.mix(math.mix(a, b, sx), math.mix(c, d, sx), sy)
+}
+
+// Noise of several sizes together, from 0.0 to 1.0.
+pub func cloudy(x: Float, y: Float, seed: Int) -> Float {
+  noise(x, y, seed) * 0.55 + noise(x * 2.1, y * 2.1, seed + 11) * 0.28 + noise(x * 4.3, y * 4.3, seed + 23) * 0.17
+}
+
+pub func smooth(low: Float, high: Float, x: Float) -> Float {
+  let t = math.clamp((x - low) / (high - low), 0.0, 1.0)
+  t * t * (3.0 - 2.0 * t)
+}
+
+// --- the land ---
+
+pub struct Land {
+  pub seed: Int
+  pub high: Array<Float>            // the height of each node
+  pub kind: Array<Int>              // the ground at each node
+  pub ore: Array<Int>               // under a mountain: kind * 100 + how much; -1 none. Kinds: 0 coal, 1 iron, 2 gold, 3 granite
+  pub tree: Array<Int>              // 0 none, else 1 + species (0 pine, 1 oak, 2 birch)
+  pub stone: Array<Int>             // how much stone lies there
+  pub start: Int                    // where the castle stands
+  pub camps: Array<Int>             // where the enemy sits
+}
+
+struct Stamp {
+  x: Float
+  z: Float
+  reach: Float
+}
+
+func stampAt(angle: Float, far: Float, reach: Float) -> Stamp {
+  let cx = cols.toFloat() * 0.5
+  let cz = rows.toFloat() * rowStep * 0.5
+  Stamp(cx + math.cos(angle) * far, cz + math.sin(angle) * far, reach)
+}
+
+impl Stamp {
+  // 1.0 at its middle, 0.0 from its reach on.
+  func weight(x: Float, z: Float) -> Float { 1.0 - smooth(self.reach * 0.35, self.reach, math.hypot(x - self.x, z - self.z)) }
+
+  func node() -> Int { nodeAt(self.x, self.z) }
+}
+
+pub func landOf(seed: Int) -> Land {
+  let turn = chance(seed, 3, 77) * 6.2831
+  let cx = cols.toFloat() * 0.5
+  let cz = rows.toFloat() * rowStep * 0.5
+  let home = Stamp(cx, cz, 8.5)
+  let hills = [stampAt(turn, 15.5, 7.5), stampAt(turn + 2.5, 19.0, 8.0), stampAt(turn + 4.3, 24.0, 9.0), stampAt(turn + 0.75, 27.0, 6.0)]
+  let lake = stampAt(turn + 1.35, 11.5, 5.0)
+  let pond = stampAt(turn + 3.5, 21.0, 4.0)
+  let camps = [stampAt(turn + 1.0, 21.5, 5.5), stampAt(turn + 3.25, 26.5, 5.5), stampAt(turn + 5.35, 26.0, 6.0)]
+  let wood = stampAt(turn + 3.7, 9.0, 5.0)
+  let quarry = stampAt(turn + 5.2, 8.0, 2.4)
+  let! high: Array<Float> = Array.filled(count, 0.0)
+  let! kind: Array<Int> = Array.filled(count, 0)
+  let! ore: Array<Int> = Array.filled(count, -1)
+  let! tree: Array<Int> = Array.filled(count, 0)
+  let! stone: Array<Int> = Array.filled(count, 0)
+  for let n in 0..count {
+    let x = xOf(n)
+    let z = zOf(n)
+    let far = math.hypot((x - cx) / cx, (z - cz) / cz)
+    let rough = cloudy(x / 20.0, z / 20.0, seed)
+    let! h = 0.5 + (rough - 0.5) * 1.5
+    let coast = far + (cloudy(x / 8.0, z / 8.0, seed + 5) - 0.5) * 0.22
+    h -= smooth(0.78, 1.02, coast) * 3.2
+    h -= lake.weight(x, z) * 1.7
+    h -= pond.weight(x, z) * 1.5
+    let! flat = home.weight(x, z)
+    for let c in camps { flat = math.max(flat, c.weight(x, z)) }
+    h = math.mix(h, 0.55, flat)
+    let! peak = 0.0
+    for let m in hills { peak = math.max(peak, m.weight(x, z)) }
+    peak = peak * (1.0 - flat)
+    let crag = 0.65 + 0.7 * cloudy(x / 3.5, z / 3.5, seed + 9)
+    let risen = peak * 3.9 * crag
+    if peak > 0.02 { h = math.max(h, 0.25) + risen }
+    h = math.max(h, -1.3)
+    high.set!(n, h)
+    let edge = colOf(n) < 2 || rowOf(n) < 2 || colOf(n) >= cols - 2 || rowOf(n) >= rows - 2
+    if edge {
+      high.set!(n, math.min(h, -0.6))
+    }
+    let level = high.get(n)
+    let ground = match {
+      when level < 0.02 => water
+      when level < 0.16 && risen < 0.3 => sand
+      when risen > 0.55 && level > 4.5 => snow
+      when risen > 0.55 => rock
+      when cloudy(x / 6.0, z / 6.0, seed + 31) > 0.56 => meadow
+      _ => grass
+    }
+    kind.set!(n, ground)
+    if ground == rock {
+      let lode = noise(x / 3.2, z / 3.2, seed + 41)
+      let which = (noise(x / 5.5 + 9.0, z / 5.5, seed + 43) * 4.0 + math.atan2(z - cz, x - cx) * 0.9 + 12.0).toInt() % 4
+      if lode > 0.22 { ore.set!(n, which * 100 + 7 + hash(n, 1, seed) % 9) }
+    }
+    if ground == grass || ground == meadow {
+      let thick = cloudy(x / 7.0, z / 7.0, seed + 51) + wood.weight(x, z) * 0.35 - home.weight(x, z) * 0.6
+      let clear = camps.any(c => c.weight(x, z) > 0.55)
+      if !clear && chance(n, 2, seed) < (thick - 0.47) * 3.4 {
+        let lofty = level > 1.0 || peak > 0.01
+        let species = match {
+          when lofty || noise(x / 9.0, z / 9.0, seed + 61) > 0.6 => 0
+          when chance(n, 4, seed) < 0.3 => 2
+          _ => 1
+        }
+        tree.set!(n, 1 + species)
+      }
+      let rubble = noise(x / 4.0, z / 4.0, seed + 71) + quarry.weight(x, z) * 0.6 - home.weight(x, z) * 0.25
+      if tree.get(n) == 0 && rubble > 0.8 && chance(n, 5, seed) < 0.75 && home.weight(x, z) < 0.75 { stone.set!(n, 3 + hash(n, 6, seed) % 4) }
+    }
+  }
+  Land(seed, high, kind, ore, tree, stone, home.node(), camps.map(c => c.node()))
+}
+
+impl Land {
+  // The height of the ground anywhere, as the triangles between the nodes lie.
+  pub func heightAt(x: Float, z: Float) -> Float {
+    let rowAt = math.clamp(z / rowStep, 0.0, (rows - 2).toFloat() + 0.999)
+    let r = math.floor(rowAt).toInt()
+    let v = rowAt - r.toFloat()
+    let off = if r % 2 == 1 { 0.5 } else { 0.0 }
+    let p = math.clamp(x - off - 0.5 * v, 0.0, (cols - 3).toFloat() + 0.999)
+    let i = math.floor(p).toInt()
+    let f = p - i.toFloat()
+    let n = r * cols + i
+    let e = n + 1
+    let below = (r + 1) * cols + i + (r % 2)
+    if f + v <= 1.0 {
+      let a = self.high.get(n)
+      a + f * (self.high.get(e) - a) + v * (self.high.get(below) - a)
+    } else {
+      let d = self.high.get(below + 1)
+      d + (1.0 - f) * (self.high.get(below) - d) + (1.0 - v) * (self.high.get(e) - d)
+    }
+  }
+
+  // The same, and never under the water.
+  pub func walkAt(x: Float, z: Float) -> Float { math.max(self.heightAt(x, z), sea) }
+}

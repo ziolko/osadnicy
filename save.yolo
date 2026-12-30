@@ -1,0 +1,134 @@
+// A game written down and read back. What is on its way is not kept: goods on the roads go
+// back to the castle, and everybody is at his post again when the game is read.
+import data.{kinds}
+import grid.{Land, near, xOf, zOf}
+import sim.{Game, Bld, Flag, Road, Man, Good, oTree, oStone, oFlag, oBld, oCrop, oYard, oNone, emptyStock, carrier, builder, worker}
+
+func numbers(list: Array<Int>) -> String { list.map(n => "${n}").join(" ") }
+
+func parsed(words: String) -> Array<Int> { words.words().filterMap(w => w.toInt()) }
+
+pub func written(game: Game) -> String {
+  let! lines: Array<String> = []
+  let! people = game.idle
+  let! reserve: Array<Int> = []
+  for let m in game.men {
+    if m.alive {
+      if m.rank >= 0 { if m.side == 1 { reserve.append!(m.rank) } } else { people += 1 }
+    }
+  }
+  lines.append!("kasztelania 1 ${game.land.seed} ${(game.time * 10.0).toInt()} ${people} ${if game.won { 1 } else { 0 }} ${game.raids}")
+  // What stands on the land, without flags and buildings: those come below.
+  let! obj: Array<Int> = []
+  for let n in 0..grid.count {
+    let o = game.obj.get(n)
+    obj.append!(if o == oTree || o == oStone || o == oCrop { o * 100 + game.objv.get(n) } else { 0 })
+  }
+  lines.append!("land ${numbers(obj)}")
+  lines.append!("ore ${numbers(game.land.ore)}")
+  for let f in game.flags {
+    if f.alive { lines.append!("flag ${f.node} ${f.owner}") }
+  }
+  for let r in game.roads {
+    if r.alive { lines.append!("road ${numbers(r.path)}") }
+  }
+  // Goods on their way are the castle's again.
+  let! lying = emptyStock()
+  for let g in game.goods {
+    if g.alive { lying.set!(g.kind, lying.get(g.kind) + 1) }
+  }
+  for let id in 0..game.blds.size() {
+    let b = game.blds.get(id)
+    if b.alive {
+      let! stock = b.stock
+      let! soldiers = b.soldiers
+      if id == 0 {
+        for let k in 0..data.goodCount { stock.set!(k, stock.get(k) + lying.get(k)) }
+        soldiers = soldiers.concat(reserve)
+      }
+      if b.duel >= 0 { soldiers.append!(b.foe) }
+      lines.append!("house ${b.kind} ${b.node} ${b.owner} ${if b.done { 1 } else { 0 }} ${b.usedPlanks} ${b.usedStones} ${b.phase} ${b.made} | ${numbers(stock)} | ${numbers(soldiers)} | ${numbers(b.out)}")
+    }
+  }
+  lines.join("\n")
+}
+
+pub func read(text: String) -> Option<Game> {
+  let lines = text.lines()
+  let head = (lines.at(0) ?? "").words()
+  if head.at(0) != Some("kasztelania") || head.at(1) != Some("1") { return None }
+  let top = parsed(lines.get(0))
+  if top.size() < 6 { return None }
+  let seed = top.get(1)
+  let fresh = grid.landOf(seed)
+  let! obj: Array<Int> = Array.filled(grid.count, 0)
+  let! objv: Array<Int> = Array.filled(grid.count, 0)
+  let! ore = fresh.ore
+  let! growing: Array<Int> = []
+  let! houses: Array<String> = []
+  let! flags: Array<Array<Int>> = []
+  let! roads: Array<Array<Int>> = []
+  for let line in lines {
+    match line.splitOnce(" ") {
+      Some(let s) => {
+        match s.before {
+          "land" => {
+            let cells = parsed(s.after)
+            if cells.size() != grid.count { return None }
+            for let n in 0..grid.count {
+              let c = cells.get(n)
+              if c > 0 {
+                obj.set!(n, c / 100)
+                objv.set!(n, c % 100)
+                if (c / 100 == oTree || c / 100 == oCrop) && c % 10 < 3 { growing.append!(n) }
+              }
+            }
+          }
+          "ore" => {
+            let cells = parsed(s.after)
+            if cells.size() != grid.count { return None }
+            ore = cells
+          }
+          "flag" => flags.append!(parsed(s.after))
+          "road" => roads.append!(parsed(s.after))
+          "house" => houses.append!(s.after)
+          _ => {}
+        }
+      }
+      None => {}
+    }
+  }
+  let inside: (Int) -> Bool = n => n >= 0 && n < grid.count
+  let! game = Game(
+    Land(...fresh, ore: ore), obj, objv, Array.filled(grid.count, 0), Array.filled(grid.count, 0), Array.filled(grid.count, 0), seed: seed * 7919 + 13 + top.get(2),
+    time: top.get(2).toFloat() / 10.0, idle: top.get(3), won: top.get(4) == 1, raids: top.get(5), growing: growing
+  )
+  for let f in flags {
+    if f.size() < 2 || !inside(f.get(0)) { return None }
+    game.newFlag!(f.get(0), f.get(1))
+  }
+  for let path in roads {
+    if path.size() < 2 || !path.all(inside) { return None }
+    if game.obj.get(path.get(0)) != oFlag || game.obj.get(path.get(path.size() - 1)) != oFlag { return None }
+    game.newRoad!(path)
+  }
+  for let house in houses {
+    let parts = house.split("|").map(parsed)
+    if parts.size() < 4 || parts.get(0).size() < 8 || parts.get(1).size() != data.goodCount { return None }
+    let h = parts.get(0)
+    let kind = h.get(0)
+    let node = h.get(1)
+    if kind < 0 || kind >= data.kindCount || !inside(node) { return None }
+    let door = near(node, 1)
+    if door < 0 || game.obj.get(door) != oFlag { return None }
+    let flag = game.objv.get(door)
+    game.restore!(Bld(
+      true, kind, node, flag, h.get(2), h.get(3) == 1, usedPlanks: h.get(4), usedStones: h.get(5), phase: h.get(6), made: h.get(7), stock: parts.get(1), coming: emptyStock(),
+      soldiers: parts.get(2), out: parts.get(3).filter(k => k >= 0 && k < data.goodCount)
+    ))
+  }
+  if game.blds.size() == 0 || game.blds.get(0).kind != data.castle { return None }
+  game.staff!()
+  game.claimLand!()
+  Some(game)
+}

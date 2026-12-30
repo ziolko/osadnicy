@@ -1,0 +1,2629 @@
+// The settlement itself: flags, roads, carriers, goods, buildings and their workers, soldiers
+// and the land they hold. Nothing here knows how any of it is drawn.
+import std/math
+import data.{Kind, kinds}
+import grid.{Land, near, xOf, zOf, distance}
+
+// What stands on a node.
+pub let oNone = 0
+pub let oTree = 1               // value: species * 10 + age (0 to 3, 3 is grown)
+pub let oStone = 2              // value: how much is left
+pub let oFlag = 3               // value: the flag
+pub let oBld = 4                // value: the building
+pub let oCrop = 5               // value: age (0 to 3, 3 is ripe)
+pub let oYard = 6               // taken by a manor next to it; value: the building
+
+// What changed and must be drawn anew.
+pub let dTrees = 1
+pub let dStones = 2
+pub let dCrops = 4
+pub let dRoads = 8
+pub let dGround = 16
+pub let dBorders = 32
+pub let dRoom = 64
+pub let dAll = 127
+
+// What a man is.
+pub let carrier = 0
+pub let builder = 1
+pub let worker = 2
+pub let recruit = 3             // a soldier on his way to a building
+pub let raider = 4              // a soldier on his way to the enemy
+pub let leaver = 5              // anyone on his way back to the castle
+
+pub struct Flag {
+  pub alive: Bool
+  pub node: Int
+  pub owner: Int
+  pub goods: Array<Int> = []
+  pub roads: Array<Int> = []
+  pub bld: Int = -1
+  pub inbound: Int = 0              // goods being carried towards it
+}
+
+pub struct Road {
+  pub alive: Bool
+  pub a: Int                        // the flags at its ends
+  pub b: Int
+  pub path: Array<Int>              // nodes from a to b
+  pub man: Int = -1                 // its carrier
+  pub called: Bool = false
+}
+
+pub struct Good {
+  pub alive: Bool
+  pub kind: Int
+  pub dest: Int                     // the building it goes to; -1: none yet
+  pub at: Int                       // the flag it lies at; -1 while carried
+  pub next: Int = -1                // the road it takes from there
+  pub taken: Bool = false           // a carrier comes for it
+}
+
+pub struct Bld {
+  pub alive: Bool
+  pub kind: Int
+  pub node: Int
+  pub flag: Int
+  pub owner: Int                    // 1 the player, 2 the enemy
+  pub done: Bool
+  pub usedPlanks: Int = 0
+  pub usedStones: Int = 0
+  pub stock: Array<Int>
+  pub coming: Array<Int>
+  pub out: Array<Int> = []          // goods made, waiting for room at the flag
+  pub worker: Int = 0               // 0 none, 1 called, 2 here
+  pub builder: Int = 0
+  pub busy: Float = 0.0             // seconds of the work under way
+  pub working: Bool = false
+  pub phase: Int = 0
+  pub soldiers: Array<Int> = []     // their ranks
+  pub marching: Int = 0             // soldiers on their way here
+  pub duel: Int = -1                // the raider fighting at its door
+  pub foe: Int = 0                  // the rank and the strength of who came out to meet him
+  pub foeHp: Int = 0
+  pub note: Int = 0                 // 0 fine, 1 nothing to work on nearby, 2 waits for goods, 3 its goods have no way out, 4 the stores are full
+  pub made: Int = 0
+}
+
+pub struct Man {
+  pub alive: Bool
+  pub role: Int
+  pub x: Float
+  pub z: Float
+  pub home: Int                     // his road or building
+  pub path: Array<Int> = []
+  pub step: Int = 0
+  pub state: Int = 0
+  pub wait: Float = 0.0
+  pub carry: Int = -1               // the kind of good in his hands
+  pub good: Int = -1
+  pub face: Float = 0.0
+  pub walking: Bool = false
+  pub stride: Float = 0.0
+  pub aim: Int = -1
+  pub rank: Int = -1                // of a soldier
+  pub hp: Int = 0
+  pub inside: Bool = false
+  pub look: Int = 0                 // the kind of building he works for, for his clothes
+  pub side: Int = 1                 // whose soldier: 1 the player's, 2 the enemy's
+  pub stuck: Int = 0                // how long a carrier has waited for room at the other flag
+}
+
+pub struct Fx {
+  pub kind: Int                     // 0 a tree falling, 1 a puff, 2 sparks
+  pub x: Float
+  pub z: Float
+  pub age: Float = 0.0
+  pub a: Int = 0
+}
+
+pub struct Game {
+  pub land: Land
+  pub obj: Array<Int>
+  pub objv: Array<Int>
+  pub road: Array<Int>              // the road through a node, plus one
+  pub owner: Array<Int>
+  pub claim: Array<Int>             // a worker is on his way to it
+  pub flags: Array<Flag> = []
+  pub roads: Array<Road> = []
+  pub goods: Array<Good> = []
+  pub spare: Array<Int> = []        // places in goods to use again
+  pub blds: Array<Bld> = []
+  pub men: Array<Man> = []
+  pub idle: Int = 26                // settlers waiting in the castle
+  pub time: Float = 0.0
+  pub seed: Int = 1
+  pub routes: Map<Int, Array<Int>> = [:]
+  pub growing: Array<Int> = []
+  pub dirty: Int = 127
+  pub tick: Float = 0.0
+  pub grow: Float = 2.0
+  pub arrive: Float = 14.0
+  pub enlist: Float = 5.0
+  pub turn: Int = 0
+  pub news: Array<String> = []
+  pub fx: Array<Fx> = []
+  pub won: Bool = false
+  pub raids: Int = 0
+  pub lost: Bool = false
+  pub foeRecruit: Float = 120.0     // seconds until the enemy enlists, builds and raids again
+  pub foeGrow: Float = 330.0
+  pub foeRaid: Float = 840.0
+  pub mode: Int = 0                 // 0 the player against the robbers, 1 a duel of two players
+  pub me: Int = 1                   // the side whose orders and questions the methods below take
+  pub home2: Int = -1               // the second player's castle
+  pub idle2: Int = 0                // settlers waiting in it
+  pub news2: Array<String> = []
+  // Fame and ranks, by side (0 is nobody).
+  pub fame: Array<Int> = [0, 0, 0]
+  pub rank: Array<Int> = [0, 0, 0]
+  pub raised: Array<Int> = [0, 0, 0]  // buildings finished
+  pub found: Array<Int> = [0, 0, 0]   // treasures found
+  pub output: Array<Int> = []         // goods the first side has made, by kind
+  pub loud: Array<String> = []        // great news for a banner: "title|words"
+  pub loud2: Array<String> = []
+  // Treasures lying on the land, found when a border reaches them.
+  pub hoards: Array<Int> = []
+  pub hid: Bool = false
+  // How hard the robbers are: 0 mild, 1 usual, 2 harsh.
+  pub level: Int = 1
+  // An event that asks the player to choose, and the next one.
+  pub event: Int = -1
+  pub eventArg: Int = 0
+  pub eventLeft: Float = 0.0
+  pub nextEvent: Float = 300.0
+  pub lastEvent: Int = -1
+  // A contract: make so many of a good in time.
+  pub dealKind: Int = -1
+  pub dealNeed: Int = 0
+  pub dealBase: Int = 0
+  pub dealLeft: Float = 0.0
+  pub dealTime: Float = 300.0
+  pub dealGift: Int = 0
+  pub nextDeal: Float = 100.0
+  pub deals: Int = 0
+  pub scored: Bool = false            // a victory was counted in the records
+}
+
+// An event as the player is shown it: what happened, and what may be done.
+pub struct Card {
+  pub title: String = ""
+  pub words: String = ""
+  pub choices: Array<String> = []
+  pub can: Array<Bool> = []
+}
+
+// What a player asks for; both computers of a duel carry it out at the same moment.
+// kind: 0 build (a the kind of building, b the node), 1 a flag (a the node), 2 a road (path),
+// 3 remove a road (a), 4 remove a flag (a), 5 pull down (a the building), 6 attack (a the building, b how many).
+pub struct Order {
+  pub side: Int = 1
+  pub kind: Int = 0
+  pub a: Int = 0
+  pub b: Int = 0
+  pub path: Array<Int> = []
+}
+
+func cardOf(title: String, words: String, choices: Array<String>, can: Array<Bool>) -> Card { Card(title: title, words: words, choices: choices, can: can) }
+
+pub func emptyStock() -> Array<Int> { Array.filled(data.goodCount, 0) }
+
+pub func newGame(seed: Int, mode: Int = 0, level: Int = 1) -> Game {
+  let land = grid.landOf(seed)
+  let! obj: Array<Int> = Array.filled(grid.count, 0)
+  let! objv: Array<Int> = Array.filled(grid.count, 0)
+  for let n in 0..grid.count {
+    if land.tree.get(n) > 0 {
+      obj.set!(n, oTree)
+      objv.set!(n, (land.tree.get(n) - 1) * 10 + 3)
+    }
+    if land.stone.get(n) > 0 {
+      obj.set!(n, oStone)
+      objv.set!(n, land.stone.get(n))
+    }
+  }
+  let! game = Game(land, obj, objv, Array.filled(grid.count, 0), Array.filled(grid.count, 0), Array.filled(grid.count, 0), seed: seed * 7919 + 13, mode: mode, home2: if mode == 1 { 1 } else { -1 }, idle2: if mode == 1 { 26 } else { 0 }, level: level.clamp(0, 2))
+  game.found!(land.start, data.castle, 1, [0, 0, 0])
+  if mode == 1 {
+    // The other player's castle stands where the farthest camp would be.
+    let! far = land.camps.get(0)
+    for let camp in land.camps {
+      if distance(camp, land.start) > distance(far, land.start) { far = camp }
+    }
+    game.found!(far, data.castle, 2, [0, 0, 0])
+  } else {
+    let! k = 0
+    for let camp in land.camps {
+      let last = k == land.camps.size() - 1
+      game.found!(camp, if last { data.fort } else { data.tower }, 2, if last { [2, 1, 1, 1, 0] } else { if k == 0 { [0, 0] } else { [1, 0, 0] } })
+      k += 1
+    }
+  }
+  let! stock = emptyStock()
+  stock.set!(data.plank, 26)
+  stock.set!(data.stone, 20)
+  stock.set!(data.log, 6)
+  stock.set!(data.fish, 6)
+  stock.set!(data.bread, 4)
+  stock.set!(data.coal, 2)
+  game.blds.set!(0, Bld(...game.blds.get(0), stock: stock))
+  if mode == 1 { game.blds.set!(1, Bld(...game.blds.get(1), stock: stock)) }
+  game.claimLand!()
+  game.begun!()
+  game
+}
+
+impl Game {
+  // --- small things ---
+
+  pub func rand!(below: Int) -> Int {
+    self.seed = (self.seed * 1103515245 + 12345) & 0x7FFFFFFF
+    (self.seed >> 8) % below.max(1)
+  }
+
+  func say!(words: String) -> Unit { self.tell!(1, words) }
+
+  // News for one side; what nobody reads is not kept for long.
+  func tell!(side: Int, words: String) -> Unit {
+    if side == 2 {
+      self.news2.append!(words)
+      if self.news2.size() > 12 { self.news2 = self.news2.slice(self.news2.size() - 12, self.news2.size()) }
+    } else {
+      self.news.append!(words)
+      if self.news.size() > 12 { self.news = self.news.slice(self.news.size() - 12, self.news.size()) }
+    }
+  }
+
+  pub func versus() -> Bool { self.mode == 1 }
+
+  // Whether a side is a player with a settlement of his own (the robbers are not).
+  pub func plays(side: Int) -> Bool { side == 1 || (side == 2 && self.mode == 1) }
+
+  pub func other() -> Int { 3 - self.me }
+
+  // The castle of a side.
+  pub func homeOf(side: Int) -> Int { if side == 2 && self.home2 >= 0 { self.home2 } else { 0 } }
+
+  pub func idleOf(side: Int) -> Int { if side == 2 { self.idle2 } else { self.idle } }
+
+  func idle!(side: Int, by: Int) -> Unit {
+    if side == 2 { self.idle2 += by } else { self.idle += by }
+  }
+
+  // The side this computer's player has: for what is asked and shown, not for what happens.
+  pub func as!(side: Int) -> Unit {
+    self.me = side
+    self.dirty = dAll
+  }
+
+  // A number that is the same on both computers of a duel as long as their games are.
+  pub func sum() -> Int {
+    let! sum = self.seed + self.idle * 31 + self.idle2 * 37 + self.turn * 7
+    for let m in self.men {
+      if m.alive { sum = (sum * 31 + (m.x * 100.0).toInt() + (m.z * 100.0).toInt() * 7 + m.role) & 0x3FFFFFFF }
+    }
+    for let b in self.blds {
+      if b.alive { sum = (sum * 31 + b.node + b.owner * 3 + b.soldiers.size() * 5 + b.stock.sum() * 11 + b.made) & 0x3FFFFFFF }
+    }
+    sum
+  }
+
+  // Carries out what a player asked for; false when it cannot be done (any more).
+  pub func order!(o: Order) -> Bool {
+    let was = self.me
+    self.me = o.side
+    let done = match o.kind {
+      0 => self.build!(o.a, o.b)
+      1 => self.flag!(o.a)
+      2 => self.buildRoad!(o.path)
+      3 => self.unroad!(o.a)
+      4 => self.removeFlag!(o.a)
+      5 => self.demolish!(o.a)
+      6 => self.attack!(o.a, o.b) > 0
+      _ => false
+    }
+    self.me = was
+    done
+  }
+
+  // Takes away a road of the side's own.
+  pub func unroad!(r: Int) -> Bool {
+    if r < 0 || r >= self.roads.size() { return false }
+    let road = self.roads.get(r)
+    if !road.alive || self.flags.get(road.a).owner != self.me { return false }
+    self.removeRoad!(r)
+    true
+  }
+
+  pub func high(n: Int) -> Float { self.land.high.get(n) }
+
+  // What changed has been drawn.
+  pub func drawn!() -> Unit { self.dirty = 0 }
+
+  // The news since the last time, for the player to read.
+  pub func told!() -> Array<String> {
+    if self.me == 2 {
+      let news = self.news2
+      self.news2 = []
+      return news
+    }
+    let news = self.news
+    self.news = []
+    news
+  }
+
+  // How uneven the ground round a node is.
+  pub func slope(n: Int) -> Float {
+    let! worst = 0.0
+    for let w in 0..6 {
+      let m = near(n, w)
+      if m >= 0 { worst = math.max(worst, math.abs(self.high(m) - self.high(n))) }
+    }
+    worst
+  }
+
+  func dry(n: Int) -> Bool {
+    let k = self.land.kind.get(n)
+    k != grid.water && k != grid.snow
+  }
+
+  func green(n: Int) -> Bool {
+    let k = self.land.kind.get(n)
+    k == grid.grass || k == grid.meadow
+  }
+
+  // All of a good in the castle and the stores.
+  pub func total(kind: Int) -> Int { self.totalOf(self.me, kind) }
+
+  pub func totalOf(side: Int, kind: Int) -> Int {
+    let! sum = 0
+    for let b in self.blds {
+      if b.alive && b.done && b.owner == side && data.isStore(b.kind) { sum += b.stock.get(kind) }
+    }
+    sum
+  }
+
+  // How many finished buildings of a kind the player has.
+  pub func have(kind: Int) -> Int {
+    let! sum = 0
+    for let b in self.blds {
+      if b.alive && b.done && b.owner == self.me && b.kind == kind { sum += 1 }
+    }
+    sum
+  }
+
+  pub func enemies() -> Int {
+    let! sum = 0
+    for let b in self.blds {
+      if b.alive && b.owner != self.me && b.owner != 0 { sum += 1 }
+    }
+    sum
+  }
+
+  pub func soldierCount() -> Int {
+    let! sum = 0
+    for let b in self.blds {
+      if b.alive && b.owner == self.me { sum += b.soldiers.size() }
+    }
+    sum
+  }
+
+  pub func people() -> Int {
+    let! sum = self.idleOf(self.me)
+    for let m in self.men {
+      if m.alive && m.side == self.me { sum += 1 }
+    }
+    sum
+  }
+
+  // --- the land a player holds ---
+
+  // seize: a building just captured, whose land is taken by force.
+  pub func claimLand!(seize: Int = -1) -> Unit {
+    // A node held stays with its holder while one of his buildings still reaches it; any other
+    // goes to the nearest building that holds land and reaches it. Land held is only taken by
+    // capturing the building that holds it.
+    let before = self.owner
+    let! owner: Array<Int> = Array.filled(grid.count, 0)
+    let! gap: Array<Float> = Array.filled(grid.count, 1000.0)
+    let! kept: Array<Bool> = Array.filled(grid.count, false)
+    let! forced: Array<Bool> = Array.filled(grid.count, false)
+    for Indexed(let id, let b) in self.blds.enumerate() {
+      let kind = kinds.get(b.kind)
+      let held = b.alive && b.done && kind.reach > 0.0 && (b.kind == data.castle || !self.plays(b.owner) || b.soldiers.size() > 0)
+      if held {
+        let cx = xOf(b.node)
+        let cz = zOf(b.node)
+        let span = kind.reach.toInt() + 2
+        let row = grid.rowOf(b.node)
+        let col = grid.colOf(b.node)
+        for let y in (row - span - 1).max(0)..(row + span + 2).min(grid.rows) {
+          for let x in (col - span - 1).max(0)..(col + span + 2).min(grid.cols) {
+            let n = y * grid.cols + x
+            let far = math.hypot(xOf(n) - cx, zOf(n) - cz)
+            if far <= kind.reach {
+              if far < gap.get(n) {
+                owner.set!(n, b.owner)
+                gap.set!(n, far)
+              }
+              if b.owner == before.get(n) && b.owner != 0 { kept.set!(n, true) }
+              if id == seize { forced.set!(n, true) }
+            }
+          }
+        }
+      }
+    }
+    for let n in 0..grid.count {
+      if kept.get(n) && !forced.get(n) { owner.set!(n, before.get(n)) }
+    }
+    self.owner = owner
+    self.dirty = self.dirty | dBorders | dRoom
+    if self.hoards.size() > 0 {
+      let! left: Array<Int> = []
+      for let n in self.hoards {
+        let side = owner.get(n)
+        if self.plays(side) { self.unearth!(side, n) } else { left.append!(n) }
+      }
+      self.hoards = left
+    }
+  }
+
+  // --- what may be built where ---
+
+  pub func canFlag(n: Int) -> Bool {
+    if n < 0 || !self.dry(n) || self.owner.get(n) != self.me || self.obj.get(n) != oNone { return false }
+    for let w in 0..6 {
+      let m = near(n, w)
+      if m >= 0 && self.obj.get(m) == oFlag { return false }
+    }
+    true
+  }
+
+  // What a node has room for: 0 nothing, 1 a flag, 2 a hut, 3 a house, 4 a manor, 5 a mine.
+  pub func roomAt(n: Int) -> Int {
+    if n < 0 || self.owner.get(n) != self.me || self.obj.get(n) != oNone || !self.dry(n) { return 0 }
+    let least = if self.canFlag(n) { 1 } else { 0 }
+    if self.road.get(n) != 0 { return least }
+    let f = near(n, 1)
+    if f < 0 { return least }
+    let door = (self.obj.get(f) == oFlag && self.flags.get(self.objv.get(f)).owner == self.me) || self.canFlag(f)
+    if !door { return least }
+    if self.land.kind.get(n) == grid.rock { return if math.abs(self.high(n) - self.high(f)) <= 1.4 { 5 } else { least } }
+    if !self.green(n) { return least }
+    let steep = self.slope(n)
+    if steep > 0.5 { return least }
+    if steep > 0.36 { return 2 }
+    if steep > 0.28 { return 3 }
+    for let w in [3, 4, 5] {
+      let m = near(n, w)
+      if m < 0 || self.obj.get(m) != oNone || self.road.get(m) != 0 || !self.dry(m) || self.owner.get(m) != self.me { return 3 }
+    }
+    4
+  }
+
+  pub func canBuild(kind: Int, n: Int) -> Bool {
+    let room = self.roomAt(n)
+    let size = kinds.get(kind).size
+    if size == 4 { room == 5 } else { room >= 2 && room <= 4 && room - 1 >= size }
+  }
+
+  // --- flags ---
+
+  pub func newFlag!(n: Int, owner: Int) -> Int {
+    let id = self.flags.size()
+    self.flags.append!(Flag(true, n, owner))
+    self.obj.set!(n, oFlag)
+    self.objv.set!(n, id)
+    self.routes = [:]
+    self.dirty = self.dirty | dRoom | dRoads | dGround
+    id
+  }
+
+  // A flag where the player asks for one; on a road it makes two roads of it.
+  pub func flag!(n: Int) -> Bool {
+    if !self.canFlag(n) { return false }
+    let through = self.road.get(n) - 1
+    if through < 0 {
+      self.newFlag!(n, self.me)
+      return true
+    }
+    let old = self.roads.get(through)
+    let at = old.path.indexWhere(p => p == n) ?? -1
+    if at <= 0 || at >= old.path.size() - 1 { return false }
+    self.removeRoad!(through)
+    self.newFlag!(n, self.me)
+    self.newRoad!(old.path.slice(0, at + 1))
+    self.newRoad!(old.path.slice(at, old.path.size()))
+    true
+  }
+
+  pub func removeFlag!(f: Int) -> Bool {
+    if f < 0 || f >= self.flags.size() || self.flags.get(f).owner != self.me { return false }
+    self.dropFlag!(f)
+  }
+
+  func dropFlag!(f: Int) -> Bool {
+    let flag = self.flags.get(f)
+    if !flag.alive || flag.bld >= 0 { return false }
+    for let r in flag.roads { self.removeRoad!(r) }
+    for let g in self.flags.get(f).goods { self.lose!(g) }
+    self.flags.set!(f, Flag(...self.flags.get(f), alive: false, goods: [], roads: []))
+    self.obj.set!(flag.node, oNone)
+    self.objv.set!(flag.node, 0)
+    self.routes = [:]
+    self.dirty = self.dirty | dRoom | dRoads | dGround
+    true
+  }
+
+  // --- roads ---
+
+  func roadFree(n: Int) -> Bool { self.obj.get(n) == oNone && self.road.get(n) == 0 && self.owner.get(n) == self.me && self.dry(n) }
+
+  // Whether a road may end at a node: at a flag of the player's, or where one can stand.
+  pub func roadEnd(n: Int) -> Bool {
+    if n < 0 { return false }
+    if self.obj.get(n) == oFlag {
+      let flag = self.flags.get(self.objv.get(n))
+      return flag.alive && flag.owner == self.me
+    }
+    self.canFlag(n)
+  }
+
+  // The shortest way for a road from a flag to a node; empty when there is none.
+  pub func roadPath(from: Int, to: Int) -> Array<Int> {
+    if from < 0 || to < 0 || from == to || !self.roadEnd(to) { return [] }
+    let! prev: Array<Int> = Array.filled(grid.count, -2)
+    let! queue: Array<Int> = [from]
+    prev.set!(from, -1)
+    let! head = 0
+    let! found = false
+    while head < queue.size() && !found && head < 2600 {
+      let n = queue.get(head)
+      head += 1
+      for let w in 0..6 {
+        let m = near(n, w)
+        if m >= 0 && !found && prev.get(m) == -2 && math.abs(self.high(m) - self.high(n)) <= 1.25 {
+          if m == to {
+            prev.set!(m, n)
+            found = true
+          } else {
+            if self.roadFree(m) {
+              prev.set!(m, n)
+              queue.append!(m)
+            }
+          }
+        }
+      }
+    }
+    if !found { return [] }
+    let! back: Array<Int> = [to]
+    let! at = to
+    while prev.get(at) >= 0 {
+      at = prev.get(at)
+      back.append!(at)
+    }
+    back.reversed()
+  }
+
+  func roadOk(path: Array<Int>) -> Bool {
+    if path.size() < 2 { return false }
+    let first = path.get(0)
+    let last = path.get(path.size() - 1)
+    if self.obj.get(first) != oFlag || !self.roadEnd(first) || !self.roadEnd(last) || first == last { return false }
+    for let i in 1..path.size() {
+      let n = path.get(i)
+      let before = path.get(i - 1)
+      if grid.wayTo(before, n) < 0 || math.abs(self.high(n) - self.high(before)) > 1.25 { return false }
+      if i < path.size() - 1 && !self.roadFree(n) { return false }
+      for let j in 0..i {
+        if path.get(j) == n { return false }
+      }
+    }
+    true
+  }
+
+  pub func newRoad!(path: Array<Int>) -> Unit {
+    let a = self.objv.get(path.get(0))
+    let b = self.objv.get(path.get(path.size() - 1))
+    let id = self.roads.size()
+    self.roads.append!(Road(true, a, b, path))
+    for let i in 1..path.size() - 1 { self.road.set!(path.get(i), id + 1) }
+    let fa = self.flags.get(a)
+    self.flags.set!(a, Flag(...fa, roads: fa.roads.append(id)))
+    let fb = self.flags.get(b)
+    self.flags.set!(b, Flag(...fb, roads: fb.roads.append(id)))
+    self.routes = [:]
+    self.dirty = self.dirty | dRoads | dRoom
+  }
+
+  // A road along a path from a flag, with flags of its own wherever one fits.
+  pub func buildRoad!(path: Array<Int>) -> Bool {
+    if !self.roadOk(path) { return false }
+    let last = path.size() - 1
+    if self.obj.get(path.get(last)) != oFlag {
+      if !self.flag!(path.get(last)) { return false }
+    }
+    let! from = 0
+    for let i in 2..last.max(2) {
+      if i - from >= 2 && last - i >= 2 && self.canFlag(path.get(i)) {
+        self.newFlag!(path.get(i), self.me)
+        self.newRoad!(path.slice(from, i + 1))
+        from = i
+      }
+    }
+    self.newRoad!(path.slice(from, last + 1))
+    true
+  }
+
+  pub func removeRoad!(r: Int) -> Unit {
+    let road = self.roads.get(r)
+    if !road.alive { return }
+    self.roads.set!(r, Road(...road, alive: false, man: -1))
+    for let i in 1..road.path.size() - 1 {
+      if self.road.get(road.path.get(i)) == r + 1 { self.road.set!(road.path.get(i), 0) }
+    }
+    for let f in [road.a, road.b] {
+      let flag = self.flags.get(f)
+      self.flags.set!(f, Flag(...flag, roads: flag.roads.filter(x => x != r)))
+      for let g in flag.goods {
+        let good = self.goods.get(g)
+        if good.next == r { self.goods.set!(g, Good(...good, next: -1, taken: false)) }
+      }
+    }
+    for let i in 0..self.men.size() {
+      let m = self.men.get(i)
+      if m.alive && m.role == carrier && m.home == r {
+        if m.good >= 0 && m.state == 3 {
+          let f = self.flags.get(m.aim)
+          self.flags.set!(m.aim, Flag(...f, inbound: (f.inbound - 1).max(0)))
+          self.putAt!(m.good, m.aim)
+        }
+        self.men.set!(i, Man(...self.men.get(i), carry: -1, good: -1))
+        self.goHome!(i)
+      }
+    }
+    self.routes = [:]
+    self.dirty = self.dirty | dRoads | dRoom
+  }
+
+  // --- ways over the roads ---
+
+  // The road to take from each flag towards one flag.
+  func routesTo(dest: Int) -> Array<Int> {
+    let size = self.flags.size()
+    let! far: Array<Int> = Array.filled(size, 1000000)
+    let! next: Array<Int> = Array.filled(size, -1)
+    far.set!(dest, 0)
+    let! queue: Array<Int> = [dest]
+    let! head = 0
+    while head < queue.size() {
+      let f = queue.get(head)
+      head += 1
+      for let r in self.flags.get(f).roads {
+        let road = self.roads.get(r)
+        if road.alive {
+          let other = if road.a == f { road.b } else { road.a }
+          let length = far.get(f) + road.path.size() - 1
+          if length < far.get(other) {
+            far.set!(other, length)
+            next.set!(other, r)
+            queue.append!(other)
+          }
+        }
+      }
+    }
+    next
+  }
+
+  // The road to take from a flag towards another; -1 when no roads lead there.
+  pub func nextRoad!(from: Int, dest: Int) -> Int {
+    if from == dest { return -1 }
+    match self.routes.find(dest) {
+      Some(let next) => next.at(from) ?? -1
+      None => {
+        let next = self.routesTo(dest)
+        self.routes.set!(dest, next)
+        next.at(from) ?? -1
+      }
+    }
+  }
+
+  func linked!(from: Int, dest: Int) -> Bool { from == dest || self.nextRoad!(from, dest) >= 0 }
+
+  // The nodes to walk from a flag to another along the roads; empty when no roads lead there.
+  func flagPath!(from: Int, dest: Int) -> Array<Int> {
+    let! path: Array<Int> = [self.flags.get(from).node]
+    let! at = from
+    let! steps = 0
+    while at != dest && steps < 400 {
+      let r = self.nextRoad!(at, dest)
+      if r < 0 { return [] }
+      let road = self.roads.get(r)
+      if road.a == at {
+        for let i in 1..road.path.size() { path.append!(road.path.get(i)) }
+        at = road.b
+      } else {
+        for let i in 1..road.path.size() { path.append!(road.path.get(road.path.size() - 1 - i)) }
+        at = road.a
+      }
+      steps += 1
+    }
+    if at == dest { path } else { [] }
+  }
+
+  func walkable(n: Int) -> Bool {
+    let o = self.obj.get(n)
+    self.dry(n) && o != oStone && o != oBld && o != oYard
+  }
+
+  // The shortest way on foot across the land; both ends may be anything. Empty when there is none.
+  pub func walkPath(from: Int, to: Int, reach: Float) -> Array<Int> {
+    if from < 0 || to < 0 { return [] }
+    if from == to { return [from] }
+    let! prev: Array<Int> = Array.filled(grid.count, -2)
+    let! queue: Array<Int> = [from]
+    prev.set!(from, -1)
+    let! head = 0
+    let! found = false
+    while head < queue.size() && !found {
+      let n = queue.get(head)
+      head += 1
+      for let w in 0..6 {
+        let m = near(n, w)
+        if m >= 0 && !found && prev.get(m) == -2 {
+          if m == to {
+            prev.set!(m, n)
+            found = true
+          } else {
+            if self.walkable(m) && (reach <= 0.0 || distance(from, m) <= reach) {
+              prev.set!(m, n)
+              queue.append!(m)
+            }
+          }
+        }
+      }
+    }
+    if !found { return [] }
+    let! back: Array<Int> = [to]
+    let! at = to
+    while prev.get(at) >= 0 {
+      at = prev.get(at)
+      back.append!(at)
+    }
+    back.reversed()
+  }
+
+  // --- buildings ---
+
+  // A finished building put there outright: the castle and the enemy's camps.
+  func found!(n: Int, kind: Int, owner: Int, soldiers: Array<Int>) -> Unit {
+    for let w in 0..6 {
+      let m = near(n, w)
+      if m >= 0 {
+        self.obj.set!(m, oNone)
+        for let v in 0..6 {
+          let far = near(m, v)
+          if far >= 0 && self.obj.get(far) != oFlag && self.obj.get(far) != oBld { self.obj.set!(far, oNone) }
+        }
+      }
+    }
+    self.obj.set!(n, oNone)
+    let f = near(n, 1)
+    let flag = self.newFlag!(f, owner)
+    let id = self.blds.size()
+    self.blds.append!(Bld(true, kind, n, flag, owner, true, stock: emptyStock(), coming: emptyStock(), soldiers: soldiers, worker: 2))
+    self.flags.set!(flag, Flag(...self.flags.get(flag), bld: id))
+    self.obj.set!(n, oBld)
+    self.objv.set!(n, id)
+    if kinds.get(kind).size == 3 { self.yard!(n, id) }
+  }
+
+  pub func yard!(n: Int, id: Int) -> Unit {
+    for let w in [3, 4, 5] {
+      let m = near(n, w)
+      if m >= 0 {
+        self.obj.set!(m, oYard)
+        self.objv.set!(m, id)
+      }
+    }
+  }
+
+  // A building as it was written down, put back on its node.
+  pub func restore!(b: Bld) -> Unit {
+    let id = self.blds.size()
+    self.blds.append!(b)
+    self.flags.set!(b.flag, Flag(...self.flags.get(b.flag), bld: id))
+    self.obj.set!(b.node, oBld)
+    self.objv.set!(b.node, id)
+    if kinds.get(b.kind).size == 3 { self.yard!(b.node, id) }
+  }
+
+  // Everybody at his post at once, as far as there are settlers: after a game was read.
+  pub func staff!() -> Unit {
+    for let r in 0..self.roads.size() {
+      let road = self.roads.get(r)
+      let side = if road.alive { self.flags.get(road.a).owner } else { 1 }
+      if road.alive && road.man < 0 && self.idleOf(side) > 0 {
+        let man = self.manAt!(carrier, road.path.get(road.path.size() / 2), r, [], -1, -1, side: side)
+        self.men.set!(man, Man(...self.men.get(man), state: 1))
+        self.roads.set!(r, Road(...road, man: man, called: true))
+        self.idle!(side, -1)
+      }
+    }
+    for let id in 0..self.blds.size() {
+      let b = self.blds.get(id)
+      if b.alive && self.plays(b.owner) && self.idleOf(b.owner) > 0 {
+        let staffed = data.isStore(b.kind) || data.isArmy(b.kind)
+        if !b.done {
+          let man = self.manAt!(builder, b.node, id, [], -1, -1, side: b.owner)
+          self.men.set!(man, Man(...self.men.get(man), state: 1))
+          self.blds.set!(id, Bld(...b, builder: 2))
+          self.idle!(b.owner, -1)
+        } else {
+          if !staffed {
+            let man = self.manAt!(worker, b.node, id, [], b.kind, -1, side: b.owner)
+            self.men.set!(man, Man(...self.men.get(man), state: 1, inside: true, wait: 1.0))
+            self.blds.set!(id, Bld(...b, worker: 2))
+            self.idle!(b.owner, -1)
+          }
+        }
+      }
+    }
+    self.dirty = dAll
+  }
+
+  // A building site where the player asks for one.
+  pub func build!(kind: Int, n: Int) -> Bool {
+    if !self.canBuild(kind, n) { return false }
+    let f = near(n, 1)
+    if self.obj.get(f) != oFlag {
+      if !self.flag!(f) { return false }
+    }
+    let flag = self.objv.get(f)
+    let id = self.blds.size()
+    self.blds.append!(Bld(true, kind, n, flag, self.me, false, stock: emptyStock(), coming: emptyStock()))
+    self.flags.set!(flag, Flag(...self.flags.get(flag), bld: id))
+    self.obj.set!(n, oBld)
+    self.objv.set!(n, id)
+    if kinds.get(kind).size == 3 { self.yard!(n, id) }
+    self.dirty = self.dirty | dRoom | dGround | dRoads
+    true
+  }
+
+  pub func demolish!(id: Int) -> Bool {
+    if id < 0 || id >= self.blds.size() || self.blds.get(id).owner != self.me { return false }
+    self.raze!(id)
+  }
+
+  // A building is gone, whoever's it was.
+  func raze!(id: Int) -> Bool {
+    let b = self.blds.get(id)
+    if !b.alive || b.kind == data.castle { return false }
+    self.blds.set!(id, Bld(...b, alive: false, soldiers: [], out: []))
+    self.obj.set!(b.node, oNone)
+    self.objv.set!(b.node, 0)
+    for let w in [3, 4, 5] {
+      let m = near(b.node, w)
+      if m >= 0 && self.obj.get(m) == oYard && self.objv.get(m) == id { self.obj.set!(m, oNone) }
+    }
+    self.flags.set!(b.flag, Flag(...self.flags.get(b.flag), bld: -1))
+    for let i in 0..self.men.size() {
+      let m = self.men.get(i)
+      let his = m.alive && m.home == id && (m.role == builder || m.role == worker || m.role == recruit)
+      if his {
+        if m.role == worker && m.aim >= 0 { self.claim.set!(m.aim, 0) }
+        self.goHome!(i)
+      }
+    }
+    if b.soldiers.size() > 0 && self.plays(b.owner) {
+      let castle = self.homeOf(b.owner)
+      let home = self.blds.get(castle)
+      self.blds.set!(castle, Bld(...home, soldiers: home.soldiers.concat(b.soldiers)))
+    }
+    if b.kind == data.farm {
+      for let n in self.around(b.node, 3.6) {
+        if self.obj.get(n) == oCrop { self.obj.set!(n, oNone) }
+      }
+      self.dirty = self.dirty | dCrops
+    }
+    if data.isArmy(b.kind) { self.claimLand!() }
+    self.fx.append!(Fx(1, xOf(b.node), zOf(b.node)))
+    self.dirty = self.dirty | dRoom | dGround | dRoads
+    true
+  }
+
+  // The nodes within a distance of one, nearest first.
+  pub func around(n: Int, reach: Float) -> Array<Int> {
+    let span = reach.toInt() + 2
+    let row = grid.rowOf(n)
+    let col = grid.colOf(n)
+    let! found: Array<Int> = []
+    for let y in (row - span).max(0)..(row + span + 1).min(grid.rows) {
+      for let x in (col - span).max(0)..(col + span + 1).min(grid.cols) {
+        let m = y * grid.cols + x
+        if distance(n, m) <= reach { found.append!(m) }
+      }
+    }
+    found.sortedBy(m => distance(n, m))
+  }
+
+  // --- goods ---
+
+  func newGood!(kind: Int, dest: Int, flag: Int) -> Int {
+    let good = Good(true, kind, dest, flag)
+    let! id = self.goods.size()
+    match self.spare.pop!() {
+      Some(let free) => {
+        id = free
+        self.goods.set!(id, good)
+      }
+      None => self.goods.append!(good)
+    }
+    let f = self.flags.get(flag)
+    self.flags.set!(flag, Flag(...f, goods: f.goods.append(id)))
+    id
+  }
+
+  // A good that is no more: the building waiting for it stops waiting.
+  func lose!(g: Int) -> Unit {
+    let good = self.goods.get(g)
+    if !good.alive { return }
+    self.unpromise!(good)
+    self.goods.set!(g, Good(...good, alive: false, at: -1))
+    self.spare.append!(g)
+  }
+
+  func unpromise!(good: Good) -> Unit {
+    if good.dest < 0 { return }
+    let b = self.blds.get(good.dest)
+    if b.alive && !(data.isStore(b.kind) && b.done) {
+      self.blds.set!(good.dest, Bld(...b, coming: b.coming.set(good.kind, (b.coming.get(good.kind) - 1).max(0))))
+    }
+  }
+
+  // Lays a good at a flag and finds its way on.
+  func putAt!(g: Int, flag: Int) -> Unit {
+    let f = self.flags.get(flag)
+    self.goods.set!(g, Good(...self.goods.get(g), at: flag, next: -1, taken: false))
+    self.flags.set!(flag, Flag(...f, goods: f.goods.append(g)))
+    self.route!(g)
+  }
+
+  // The nearest store of the player's that roads lead to from a flag; -1 when none.
+  func storeFor!(flag: Int) -> Int {
+    let! best = -1
+    let! bestGap = 1000000.0
+    let from = self.flags.get(flag).node
+    for let i in 0..self.blds.size() {
+      let b = self.blds.get(i)
+      if b.alive && b.done && b.owner == self.flags.get(flag).owner && data.isStore(b.kind) {
+        let gap = distance(from, b.node)
+        if gap < bestGap && self.linked!(flag, b.flag) {
+          best = i
+          bestGap = gap
+        }
+      }
+    }
+    best
+  }
+
+  // Decides the road a good lying at a flag takes next; it may be home already.
+  func route!(g: Int) -> Unit {
+    let! good = self.goods.get(g)
+    if !good.alive || good.at < 0 { return }
+    let alive = good.dest >= 0 && self.blds.get(good.dest).alive && self.blds.get(good.dest).owner == self.flags.get(good.at).owner
+    let reached = alive && self.linked!(good.at, self.blds.get(good.dest).flag)
+    if !reached {
+      if alive { self.unpromise!(good) }
+      good = Good(...good, dest: self.storeFor!(good.at), next: -1)
+      self.goods.set!(g, good)
+      if good.dest < 0 { return }
+    }
+    let home = self.blds.get(good.dest).flag
+    if home == good.at {
+      self.deliver!(g)
+      return
+    }
+    self.goods.set!(g, Good(...good, next: self.nextRoad!(good.at, home)))
+  }
+
+  // A good comes into the building it was sent to.
+  func deliver!(g: Int) -> Unit {
+    let good = self.goods.get(g)
+    if good.at >= 0 {
+      let f = self.flags.get(good.at)
+      self.flags.set!(good.at, Flag(...f, goods: f.goods.filter(x => x != g)))
+    }
+    let b = self.blds.get(good.dest)
+    let! coming = b.coming
+    if !(data.isStore(b.kind) && b.done) { coming.set!(good.kind, (coming.get(good.kind) - 1).max(0)) }
+    self.blds.set!(good.dest, Bld(...b, coming: coming, stock: b.stock.set(good.kind, b.stock.get(good.kind) + 1)))
+    self.goods.set!(g, Good(...good, alive: false, at: -1))
+    self.spare.append!(g)
+  }
+
+  // How many more of a good a building asks for.
+  pub func wants(id: Int, kind: Int) -> Int {
+    let b = self.blds.get(id)
+    if !b.alive || !self.plays(b.owner) { return 0 }
+    let about = kinds.get(b.kind)
+    let got = b.stock.get(kind) + b.coming.get(kind)
+    if !b.done {
+      return match {
+        when kind == data.plank => about.planks - b.usedPlanks - got
+        when kind == data.stone => about.stones - b.usedStones - got
+        _ => 0
+      }
+    }
+    if kind == data.coin && data.isArmy(b.kind) { return if b.soldiers.any(r => r < 3) { 1 - got } else { 0 } }
+    if !about.needs.contains(kind) || data.isStore(b.kind) { return 0 }
+    (if data.isMine(b.kind) { 2 } else { data.keeps }) - got
+  }
+
+  // Whether the stores have plenty of a good: making more would only fill the roads.
+  func glut(side: Int, kind: Int) -> Bool {
+    kind >= 0 && self.totalOf(side, kind) >= 40
+  }
+
+  func flagHasRoom(flag: Int) -> Bool {
+    let f = self.flags.get(flag)
+    f.goods.size() + f.inbound < data.flagRoom
+  }
+
+  // Sends the first good a building made on its way: to who needs it, else to a store.
+  func sendOut!(id: Int) -> Unit {
+    let b = self.blds.get(id)
+    if b.out.size() == 0 || !self.flagHasRoom(b.flag) { return }
+    let kind = b.out.get(0)
+    let! dest = -1
+    let! bestGap = 1000000.0
+    for let i in 0..self.blds.size() {
+      let lacks = if i == id || self.blds.get(i).owner != b.owner { 0 } else { self.wants(i, kind) }
+      if lacks > 0 {
+        // Who lacks more comes first; among those, the nearer.
+        let gap = distance(b.node, self.blds.get(i).node) - lacks.toFloat() * 1000.0
+        if gap < bestGap && self.linked!(b.flag, self.blds.get(i).flag) {
+          dest = i
+          bestGap = gap
+        }
+      }
+    }
+    if dest >= 0 {
+      let to = self.blds.get(dest)
+      self.blds.set!(dest, Bld(...to, coming: to.coming.set(kind, to.coming.get(kind) + 1)))
+    } else {
+      dest = self.storeFor!(b.flag)
+    }
+    if dest < 0 {
+      self.blds.set!(id, Bld(...self.blds.get(id), note: 3))
+      return
+    }
+    let now = self.blds.get(id)
+    self.blds.set!(id, Bld(...now, out: now.out.slice(1, now.out.size()), note: if now.note == 3 { 0 } else { now.note }))
+    let g = self.newGood!(kind, dest, b.flag)
+    self.route!(g)
+  }
+
+  // Brings a building one of a good from a store that has it.
+  func supply!(id: Int, kind: Int, sent!: Array<Int>) -> Unit {
+    let to = self.blds.get(id)
+    let! from = -1
+    let! bestGap = 1000000.0
+    for let i in 0..self.blds.size() {
+      let s = self.blds.get(i)
+      if i != id && s.alive && s.done && s.owner == to.owner && data.isStore(s.kind) && s.stock.get(kind) > 0 && !sent.contains(i) {
+        let gap = distance(to.node, s.node)
+        if gap < bestGap && self.flagHasRoom(s.flag) && self.linked!(s.flag, to.flag) {
+          from = i
+          bestGap = gap
+        }
+      }
+    }
+    if from < 0 { return }
+    sent.append!(from)
+    let s = self.blds.get(from)
+    self.blds.set!(from, Bld(...s, stock: s.stock.set(kind, s.stock.get(kind) - 1)))
+    let now = self.blds.get(id)
+    self.blds.set!(id, Bld(...now, coming: now.coming.set(kind, now.coming.get(kind) + 1)))
+    let g = self.newGood!(kind, id, s.flag)
+    self.route!(g)
+  }
+
+  // --- people ---
+
+  func manAt!(role: Int, node: Int, home: Int, path: Array<Int>, look: Int, rank: Int, side: Int = 1) -> Int {
+    let id = self.men.size()
+    self.men.append!(Man(true, role, xOf(node), zOf(node), home, path: path, look: look, rank: rank, hp: 3 + rank.max(0), side: side))
+    id
+  }
+
+  // The store to send a man from to a flag, and his way: the store's node first. Empty when no roads lead there.
+  func wayFromStore!(flag: Int) -> Array<Int> {
+    let from = self.storeFor!(flag)
+    if from < 0 { return [] }
+    let s = self.blds.get(from)
+    let path = self.flagPath!(s.flag, flag)
+    if path.size() == 0 { return [] }
+    [s.node].concat(path)
+  }
+
+  func nodeOfMan(m: Man) -> Int { grid.nodeAt(m.x, m.z) }
+
+  // Sends a man back to the castle; where no way leads, he is simply there.
+  func goHome!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    if !m.alive { return }
+    let castle = self.blds.get(self.homeOf(m.side))
+    let path = self.walkPath(self.nodeOfMan(m), self.flags.get(castle.flag).node, 0.0)
+    if path.size() == 0 {
+      self.retire!(i)
+      return
+    }
+    self.men.set!(i, Man(...m, role: leaver, state: 0, path: path.append(castle.node), step: 0, carry: -1, good: -1, inside: false, wait: 0.0, aim: -1))
+  }
+
+  func retire!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    if !m.alive { return }
+    self.men.set!(i, Man(...m, alive: false, path: []))
+    if m.rank >= 0 {
+      let castle = self.homeOf(m.side)
+      let home = self.blds.get(castle)
+      self.blds.set!(castle, Bld(...home, soldiers: home.soldiers.append(m.rank)))
+    } else {
+      self.idle!(m.side, 1)
+    }
+  }
+
+  // A raider with nothing left to raid: the player's walks to the castle, the enemy's is back in his hold.
+  func back!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    if self.plays(m.side) {
+      self.goHome!(i)
+      return
+    }
+    self.men.set!(i, Man(...m, alive: false, path: []))
+    let b = self.blds.get(m.home)
+    if b.alive && b.owner == 2 { self.blds.set!(m.home, Bld(...b, soldiers: b.soldiers.append(m.rank))) }
+  }
+
+  func kill!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    self.men.set!(i, Man(...m, alive: false, path: []))
+    self.fx.append!(Fx(1, m.x, m.z))
+  }
+
+  // The first good at a flag that waits for a road and for which no carrier comes yet.
+  func jobAt(r: Int, flag: Int) -> Int {
+    for let g in self.flags.get(flag).goods {
+      let good = self.goods.get(g)
+      if good.next == r && !good.taken { return g }
+    }
+    -1
+  }
+
+  // The nodes of a road from where a man stands on it to one of its flags.
+  func alongRoad(road: Road, from: Int, flag: Int) -> Array<Int> {
+    let at = road.path.indexWhere(p => p == from) ?? (road.path.size() / 2)
+    if flag == road.a { road.path.slice(0, at + 1).reversed() } else { road.path.slice(at, road.path.size()) }
+  }
+
+  func toMiddle(road: Road, from: Int) -> Array<Int> {
+    let at = road.path.indexWhere(p => p == from) ?? 0
+    let mid = road.path.size() / 2
+    if at <= mid { road.path.slice(at, mid + 1) } else { road.path.slice(mid, at + 1).reversed() }
+  }
+
+  func fetch!(i: Int, g: Int, flag: Int) -> Unit {
+    let m = self.men.get(i)
+    let road = self.roads.get(m.home)
+    self.goods.set!(g, Good(...self.goods.get(g), taken: true))
+    self.men.set!(i, Man(...m, state: 2, good: g, aim: flag, path: self.alongRoad(road, self.nodeOfMan(m), flag), step: 1))
+  }
+
+  func carry!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    let r = m.home
+    let road = self.roads.get(r)
+    if !road.alive {
+      self.goHome!(i)
+      return
+    }
+    match m.state {
+      1 => {
+        let atA = self.jobAt(r, road.a)
+        let atB = if atA >= 0 { -1 } else { self.jobAt(r, road.b) }
+        match {
+          when atA >= 0 => self.fetch!(i, atA, road.a)
+          when atB >= 0 => self.fetch!(i, atB, road.b)
+          _ => self.men.set!(i, Man(...m, wait: 0.2))
+        }
+      }
+      2 => {
+        let good = self.goods.get(m.good)
+        let other = if m.aim == road.a { road.b } else { road.a }
+        if !good.alive || good.at != m.aim || good.next != r {
+          self.men.set!(i, Man(...m, state: 1, good: -1))
+          return
+        }
+        let home = good.dest >= 0 && self.blds.get(good.dest).alive && self.blds.get(good.dest).flag == other
+        // A full flag still takes a good when one leaves it by this road at once, and after a long wait anyway.
+        if !home && !self.flagHasRoom(other) && self.jobAt(r, other) < 0 && m.stuck < 12 {
+          self.men.set!(i, Man(...m, wait: 0.5, stuck: m.stuck + 1))
+          return
+        }
+        let f = self.flags.get(m.aim)
+        self.flags.set!(m.aim, Flag(...f, goods: f.goods.filter(x => x != m.good)))
+        self.goods.set!(m.good, Good(...good, at: -1, taken: false))
+        let o = self.flags.get(other)
+        self.flags.set!(other, Flag(...o, inbound: o.inbound + 1))
+        self.men.set!(i, Man(...m, state: 3, stuck: 0, carry: good.kind, aim: other, path: self.alongRoad(road, self.nodeOfMan(m), other), step: 1, wait: 0.25))
+      }
+      3 => {
+        let f = self.flags.get(m.aim)
+        self.flags.set!(m.aim, Flag(...f, inbound: (f.inbound - 1).max(0)))
+        self.putAt!(m.good, m.aim)
+        let more = self.jobAt(r, m.aim)
+        if more >= 0 {
+          self.goods.set!(more, Good(...self.goods.get(more), taken: true))
+          self.men.set!(i, Man(...m, state: 2, carry: -1, good: more, path: [], step: 0, wait: 0.25))
+        } else {
+          self.men.set!(i, Man(...m, state: 4, carry: -1, good: -1, path: self.toMiddle(road, self.nodeOfMan(m)), step: 1, wait: 0.15))
+        }
+      }
+      _ => self.men.set!(i, Man(...m, state: 1))
+    }
+  }
+
+  // Where an outdoor worker goes next: -1 when there is nothing for him.
+  func outing!(b: Bld) -> Int {
+    match {
+      when b.kind == data.woodcutter => {
+        for let n in self.around(b.node, 6.5) {
+          if self.obj.get(n) == oTree && self.objv.get(n) % 10 == 3 && self.claim.get(n) == 0 { return n }
+        }
+        -1
+      }
+      when b.kind == data.quarry => {
+        for let n in self.around(b.node, 7.5) {
+          if self.obj.get(n) == oStone && self.claim.get(n) == 0 { return n }
+        }
+        -1
+      }
+      when b.kind == data.fisher => {
+        for let n in self.around(b.node, 7.0) {
+          if self.obj.get(n) == oNone && self.dry(n) && self.claim.get(n) == 0 && self.shore(n) { return n }
+        }
+        -1
+      }
+      when b.kind == data.forester => {
+        let spots = self.around(b.node, 5.5)
+        let from = self.rand!(spots.size())
+        for let k in 0..spots.size() {
+          let n = spots.get((from + k) % spots.size())
+          if self.plantable(n) && distance(n, b.node) > 1.3 { return n }
+        }
+        -1
+      }
+      _ => {
+        let spots = self.around(b.node, 3.0)
+        let! fields = 0
+        for let n in spots {
+          if self.obj.get(n) == oCrop {
+            fields += 1
+            if self.objv.get(n) == 3 && self.claim.get(n) == 0 { return n }
+          }
+        }
+        if fields >= 7 { return -1 }
+        for let n in spots {
+          if self.plantable(n) && distance(n, b.node) > 1.3 && self.slope(n) < 0.4 { return n }
+        }
+        -1
+      }
+    }
+  }
+
+  func shore(n: Int) -> Bool {
+    for let w in 0..6 {
+      let m = near(n, w)
+      if m >= 0 && self.land.kind.get(m) == grid.water { return true }
+    }
+    false
+  }
+
+  func plantable(n: Int) -> Bool {
+    if self.obj.get(n) != oNone || self.road.get(n) != 0 || self.claim.get(n) != 0 || !self.green(n) { return false }
+    let! crowded = 0
+    for let w in 0..6 {
+      let m = near(n, w)
+      if m >= 0 {
+        let o = self.obj.get(m)
+        if o == oFlag || o == oBld { return false }
+        if o == oTree { crowded += 1 }
+      }
+    }
+    crowded <= 3
+  }
+
+  func work!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    let b = self.blds.get(m.home)
+    if !b.alive {
+      self.goHome!(i)
+      return
+    }
+    let about = kinds.get(b.kind)
+    match m.state {
+      0 => {
+        self.blds.set!(m.home, Bld(...b, worker: 2))
+        self.men.set!(i, Man(...m, state: 1, inside: true, wait: 1.0, path: [], step: 0))
+      }
+      1 => {
+        if !about.outdoor || b.out.size() >= 2 {
+          self.men.set!(i, Man(...m, wait: 1.0))
+          return
+        }
+        if self.glut(b.owner, about.makes) {
+          self.blds.set!(m.home, Bld(...b, note: 4))
+          self.men.set!(i, Man(...m, wait: 5.0))
+          return
+        }
+        let spot = self.outing!(b)
+        let path = if spot >= 0 { self.walkPath(b.node, spot, 9.0) } else { [] }
+        if path.size() < 2 {
+          self.blds.set!(m.home, Bld(...self.blds.get(m.home), note: 1))
+          self.men.set!(i, Man(...m, wait: 4.0))
+          return
+        }
+        self.claim.set!(spot, 1)
+        self.blds.set!(m.home, Bld(...self.blds.get(m.home), note: 0))
+        self.men.set!(i, Man(...m, state: 2, inside: false, aim: spot, path: path, step: 1))
+      }
+      2 => {
+        let long = match {
+          when b.kind == data.woodcutter => 5.0
+          when b.kind == data.quarry => 5.5
+          when b.kind == data.fisher => 7.0
+          when b.kind == data.forester => 3.0
+          _ => 3.5
+        }
+        self.men.set!(i, Man(...m, state: 3, wait: long * self.pace(b.owner)))
+      }
+      3 => {
+        let spot = m.aim
+        let! got = -1
+        self.claim.set!(spot, 0)
+        match {
+          when b.kind == data.woodcutter => {
+            if self.obj.get(spot) == oTree {
+              self.fx.append!(Fx(0, xOf(spot), zOf(spot), a: self.objv.get(spot) / 10))
+              self.obj.set!(spot, oNone)
+              self.dirty = self.dirty | dTrees | dRoom
+              got = data.log
+            }
+          }
+          when b.kind == data.quarry => {
+            if self.obj.get(spot) == oStone {
+              let left = self.objv.get(spot) - 1
+              self.objv.set!(spot, left)
+              if left <= 0 { self.obj.set!(spot, oNone) }
+              self.dirty = self.dirty | dStones | dRoom
+              got = data.stone
+            }
+          }
+          when b.kind == data.fisher => {
+            if self.rand!(100) < 85 { got = data.fish }
+          }
+          when b.kind == data.forester => {
+            if self.plantable(spot) {
+              self.obj.set!(spot, oTree)
+              let lofty = self.high(spot) > 1.0
+              self.objv.set!(spot, (if lofty { 0 } else { self.rand!(3) }) * 10)
+              self.growing.append!(spot)
+              self.dirty = self.dirty | dTrees | dRoom
+            }
+          }
+          _ => {
+            if self.obj.get(spot) == oCrop {
+              if self.objv.get(spot) == 3 {
+                self.obj.set!(spot, oNone)
+                got = data.grain
+              }
+            } else {
+              if self.plantable(spot) {
+                self.obj.set!(spot, oCrop)
+                self.objv.set!(spot, 0)
+                self.growing.append!(spot)
+              }
+            }
+            self.dirty = self.dirty | dCrops | dRoom | dGround
+          }
+        }
+        let back = self.walkPath(spot, b.node, 12.0)
+        self.men.set!(i, Man(...m, state: 4, carry: got, aim: -1, path: if back.size() > 0 { back } else { [b.node] }, step: 1))
+      }
+      _ => {
+        let now = self.blds.get(m.home)
+        if m.carry >= 0 {
+          self.blds.set!(m.home, Bld(...now, out: now.out.append(m.carry), made: now.made + 1))
+          self.earned!(now.owner, m.carry)
+        }
+        self.men.set!(i, Man(...m, state: 1, inside: true, carry: -1, wait: 2.5, path: [], step: 0))
+      }
+    }
+  }
+
+  func arrived!(i: Int) -> Unit {
+    let m = self.men.get(i)
+    match m.role {
+      carrier => {
+        if m.state == 0 {
+          self.men.set!(i, Man(...m, state: 1))
+        } else {
+          self.carry!(i)
+        }
+      }
+      builder => {
+        let b = self.blds.get(m.home)
+        if !b.alive || b.done {
+          self.goHome!(i)
+          return
+        }
+        if m.state == 0 {
+          self.blds.set!(m.home, Bld(...b, builder: 2))
+          self.men.set!(i, Man(...m, state: 1, path: [], step: 0))
+        } else {
+          self.men.set!(i, Man(...m, wait: 1.0))
+        }
+      }
+      worker => self.work!(i)
+      recruit => {
+        let b = self.blds.get(m.home)
+        if !b.alive || b.owner != m.side || !b.done {
+          self.goHome!(i)
+          return
+        }
+        let first = b.soldiers.size() == 0
+        self.blds.set!(m.home, Bld(...b, soldiers: b.soldiers.append(m.rank), marching: (b.marching - 1).max(0)))
+        self.men.set!(i, Man(...m, alive: false, path: []))
+        if first {
+          self.claimLand!()
+          self.tell!(b.owner, "${kinds.get(b.kind).name}: załoga na miejscu, granice się przesunęły.")
+        }
+      }
+      raider => {
+        let b = self.blds.get(m.aim)
+        if !b.alive {
+          self.back!(i)
+          return
+        }
+        if b.owner == m.side {
+          if b.soldiers.size() < kinds.get(b.kind).soldiers {
+            self.blds.set!(m.aim, Bld(...b, soldiers: b.soldiers.append(m.rank)))
+            self.men.set!(i, Man(...m, alive: false, path: []))
+          } else {
+            self.back!(i)
+          }
+          return
+        }
+        if m.state == 0 { self.men.set!(i, Man(...m, state: 1)) } else { self.men.set!(i, Man(...m, wait: 0.3)) }
+      }
+      _ => self.retire!(i)
+    }
+  }
+
+  func stepMan!(i: Int, dt: Float) -> Unit {
+    let m = self.men.get(i)
+    if !m.alive { return }
+    if m.wait > 0.0 {
+      self.men.set!(i, Man(...m, wait: m.wait - dt, walking: false))
+      return
+    }
+    if m.step < m.path.size() {
+      let to = m.path.get(m.step)
+      let dx = xOf(to) - m.x
+      let dz = zOf(to) - m.z
+      let gap = math.hypot(dx, dz)
+      let pace = (if m.carry >= 0 { 0.95 } else { 1.1 }) * dt
+      if gap <= pace {
+        self.men.set!(i, Man(...m, x: xOf(to), z: zOf(to), step: m.step + 1, walking: true, stride: m.stride + gap, inside: false))
+      } else {
+        self.men.set!(i, Man(...m, x: m.x + dx / gap * pace, z: m.z + dz / gap * pace, face: math.atan2(dx, dz), walking: true, stride: m.stride + pace, inside: false))
+      }
+      return
+    }
+    if m.walking { self.men.set!(i, Man(...m, walking: false)) }
+    self.arrived!(i)
+  }
+
+  // --- what buildings do ---
+
+  func finish!(id: Int) -> Unit {
+    let b = self.blds.get(id)
+    self.blds.set!(id, Bld(...b, done: true, builder: 0, busy: 0.0, stock: emptyStock(), coming: emptyStock()))
+    for let i in 0..self.men.size() {
+      let m = self.men.get(i)
+      if m.alive && m.role == builder && m.home == id { self.goHome!(i) }
+    }
+    self.tell!(b.owner, "Ukończono: ${kinds.get(b.kind).name}.")
+    if self.plays(b.owner) {
+      self.raised.set!(b.owner, (self.raised.at(b.owner) ?? 0) + 1)
+      self.gain!(b.owner, if data.isArmy(b.kind) { 12 } else { 6 })
+    }
+    self.dirty = self.dirty | dGround
+  }
+
+  // Takes a unit of ore from under a mine; false when none is left.
+  func dig!(b: Bld) -> Bool {
+    let ore = data.oreOf(b.kind)
+    for let n in self.around(b.node, 2.6) {
+      let lode = self.land.ore.get(n)
+      if lode >= 0 && lode / 100 == ore && lode % 100 > 0 {
+        let left = lode - 1
+        self.land = Land(...self.land, ore: self.land.ore.set(n, if left % 100 == 0 { -1 } else { left }))
+        return true
+      }
+    }
+    false
+  }
+
+  // How much ore a mine at a node would still find.
+  pub func lodeAt(node: Int, kind: Int) -> Int {
+    let ore = data.oreOf(kind)
+    let! sum = 0
+    for let n in self.around(node, 2.6) {
+      let lode = self.land.ore.get(n)
+      if lode >= 0 && lode / 100 == ore { sum += lode % 100 }
+    }
+    sum
+  }
+
+  func produce!(id: Int, dt: Float) -> Unit {
+    let b = self.blds.get(id)
+    let about = kinds.get(b.kind)
+    if b.working {
+      if b.busy - dt > 0.0 {
+        self.blds.set!(id, Bld(...b, busy: b.busy - dt))
+        return
+      }
+      let made = if b.kind == data.armory && b.phase % 2 == 1 { data.shield } else { about.makes }
+      self.blds.set!(id, Bld(...b, working: false, busy: 0.0, out: b.out.append(made), phase: b.phase + 1, made: b.made + 1))
+      self.earned!(b.owner, made)
+      return
+    }
+    if b.out.size() >= 2 { return }
+    if self.turn % 8 == id % 8 || b.note == 4 {
+      let full = self.glut(b.owner, about.makes)
+      if full != (b.note == 4) { self.blds.set!(id, Bld(...b, note: if full { 4 } else { 0 })) }
+      if full { return }
+    }
+    let! stock = b.stock
+    if data.isMine(b.kind) {
+      let food = if stock.get(data.fish) >= stock.get(data.bread) { data.fish } else { data.bread }
+      if stock.get(food) == 0 {
+        if b.note != 2 { self.blds.set!(id, Bld(...b, note: 2)) }
+        return
+      }
+      if !self.dig!(b) {
+        if b.note != 1 {
+          self.blds.set!(id, Bld(...b, note: 1))
+          self.tell!(b.owner, "${about.name}: złoże wyczerpane.")
+        }
+        return
+      }
+      stock.set!(food, stock.get(food) - 1)
+    } else {
+      for let k in about.needs {
+        if stock.get(k) == 0 {
+          if b.note != 2 { self.blds.set!(id, Bld(...b, note: 2)) }
+          return
+        }
+      }
+      for let k in about.needs { stock.set!(k, stock.get(k) - 1) }
+    }
+    self.blds.set!(id, Bld(...b, stock: stock, working: true, busy: about.time * self.pace(b.owner), note: 0))
+  }
+
+  func duel!(id: Int, dt: Float) -> Unit {
+    let b = self.blds.get(id)
+    if b.duel < 0 {
+      let! comer = -1
+      for let i in 0..self.men.size() {
+        let m = self.men.get(i)
+        if comer < 0 && m.alive && m.role == raider && m.aim == id && m.state == 1 && m.side != b.owner { comer = i }
+      }
+      if comer < 0 { return }
+      // In the castle, when no soldier is left, a settler takes up arms.
+      let militia = b.soldiers.size() == 0 && b.kind == data.castle && self.plays(b.owner) && self.idleOf(b.owner) > 0
+      if b.soldiers.size() == 0 && !militia {
+        self.capture!(id, comer)
+        return
+      }
+      if militia { self.idle!(b.owner, -1) }
+      let rank = if militia { 0 } else { b.soldiers.get(b.soldiers.size() - 1) }
+      self.blds.set!(id, Bld(...b, soldiers: if militia { b.soldiers } else { b.soldiers.dropLast() }, duel: comer, foe: rank, foeHp: 3 + rank, busy: 1.0))
+      let m = self.men.get(comer)
+      let door = b.node
+      self.men.set!(comer, Man(...m, state: 2, face: math.atan2(xOf(door) - m.x, zOf(door) - m.z)))
+      return
+    }
+    let m = self.men.get(b.duel)
+    if !m.alive {
+      self.blds.set!(id, Bld(...b, duel: -1, soldiers: b.soldiers.append(b.foe)))
+      return
+    }
+    if b.busy - dt > 0.0 {
+      self.blds.set!(id, Bld(...b, busy: b.busy - dt))
+      return
+    }
+    let odds = 50 + 9 * (m.rank - b.foe)
+    let hit = self.rand!(100) < odds
+    self.fx.append!(Fx(2, (m.x + xOf(b.node)) * 0.5, (m.z + zOf(b.node)) * 0.5))
+    if hit {
+      if b.foeHp <= 1 {
+        self.fx.append!(Fx(1, m.x * 0.4 + xOf(b.node) * 0.6, m.z * 0.4 + zOf(b.node) * 0.6))
+        self.blds.set!(id, Bld(...b, duel: -1, busy: 0.0))
+        self.men.set!(b.duel, Man(...m, state: 1, wait: 0.6))
+      } else {
+        self.blds.set!(id, Bld(...b, foeHp: b.foeHp - 1, busy: 0.75))
+      }
+    } else {
+      if m.hp <= 1 {
+        self.kill!(b.duel)
+        self.blds.set!(id, Bld(...b, duel: -1, busy: 0.0, soldiers: b.soldiers.append(b.foe)))
+      } else {
+        self.men.set!(b.duel, Man(...m, hp: m.hp - 1))
+        self.blds.set!(id, Bld(...b, busy: 0.75))
+      }
+    }
+  }
+
+  func capture!(id: Int, by: Int) -> Unit {
+    let b = self.blds.get(id)
+    let m = self.men.get(by)
+    if self.plays(b.owner) {
+      // Taken from a player, by the robbers or by the other player.
+      self.men.set!(by, Man(...m, alive: false, path: []))
+      if b.kind == data.castle {
+        if b.owner == 1 { self.lost = true } else { self.won = true }
+        self.tell!(b.owner, if self.mode == 1 { "Kasztel padł. Przeciwnik zajął osadę." } else { "Kasztel padł. Rozbójnicy zajęli osadę." })
+        self.tell!(m.side, "Zwycięstwo! Kasztel przeciwnika padł.")
+        return
+      }
+      self.blds.set!(id, Bld(...b, owner: m.side, soldiers: [m.rank], duel: -1, marching: 0, stock: emptyStock(), coming: emptyStock(), out: [], note: 0))
+      for let r in self.flags.get(b.flag).roads { self.removeRoad!(r) }
+      for let g in self.flags.get(b.flag).goods { self.lose!(g) }
+      self.flags.set!(b.flag, Flag(...self.flags.get(b.flag), owner: m.side, goods: [], roads: []))
+      for let i in 0..self.men.size() {
+        let his = self.men.get(i)
+        if his.alive && his.role == recruit && his.home == id { self.goHome!(i) }
+      }
+      self.tell!(b.owner, "${if self.mode == 1 { "Przeciwnik zdobył" } else { "Rozbójnicy zdobyli" }}: ${kinds.get(b.kind).name}!")
+      self.tell!(m.side, "Zdobyto: ${kinds.get(b.kind).name}!")
+      self.gain!(m.side, 60)
+      self.claimLand!(seize: id)
+      self.shrink!()
+      self.routes = [:]
+      self.dirty = dAll
+      return
+    }
+    self.blds.set!(id, Bld(...b, owner: 1, soldiers: [m.rank], duel: -1, marching: 0, stock: emptyStock(), coming: emptyStock()))
+    self.men.set!(by, Man(...m, alive: false, path: []))
+    self.flags.set!(b.flag, Flag(...self.flags.get(b.flag), owner: 1))
+    self.gain!(1, 60)
+    self.claimLand!(seize: id)
+    self.routes = [:]
+    self.dirty = dAll
+    let! holds = 0
+    for let one in self.blds {
+      if one.alive && one.owner == 2 { holds += 1 }
+    }
+    if holds == 0 {
+      self.won = true
+      self.say!("Zwycięstwo! Ostatnia warownia wroga padła.")
+    } else {
+      self.say!("Zdobyto: ${kinds.get(b.kind).name}! Pozostało warowni wroga: ${holds}.")
+    }
+  }
+
+  // After land was lost: what the player had on it is gone.
+  func shrink!() -> Unit {
+    for let round in 0..3 {
+      for let id in 0..self.blds.size() {
+        let b = self.blds.get(id)
+        if b.alive && self.plays(b.owner) && b.kind != data.castle && self.owner.get(b.node) != b.owner {
+          self.tell!(b.owner, "Stracono: ${kinds.get(b.kind).name}. Ta ziemia należy teraz do wroga.")
+          self.raze!(id)
+        }
+      }
+    }
+    for let r in 0..self.roads.size() {
+      let road = self.roads.get(r)
+      if road.alive {
+        let! foreign = false
+        let side = self.flags.get(road.a).owner
+        for let n in road.path {
+          if self.owner.get(n) != side { foreign = true }
+        }
+        if foreign { self.removeRoad!(r) }
+      }
+    }
+    for let f in 0..self.flags.size() {
+      let flag = self.flags.get(f)
+      if flag.alive && self.plays(flag.owner) && flag.bld < 0 && self.owner.get(flag.node) != flag.owner { self.dropFlag!(f) }
+    }
+  }
+
+  // --- the enemy: robbers who enlist, build holds towards the settlement and raid it ---
+
+  func foeEnlist!() -> Unit {
+    let minutes = self.time / 60.0
+    let front = (self.time / 100.0).toInt() % 2 == 0
+    let! best = -1
+    let! room = 0
+    for let id in 0..self.blds.size() {
+      let b = self.blds.get(id)
+      if b.alive && b.owner == 2 {
+        // By turns the hold with the most room, and the one nearest to the settlement.
+        let free = kinds.get(b.kind).soldiers - b.soldiers.size()
+        let worth = if front { if free > 0 { 1000 - distance(b.node, self.blds.get(0).node).toInt() } else { 0 } } else { free }
+        if worth > room {
+          best = id
+          room = worth
+        }
+      }
+    }
+    if best >= 0 {
+      let b = self.blds.get(best)
+      self.blds.set!(best, Bld(...b, soldiers: b.soldiers.append(if minutes > 30.0 { 1 } else { 0 })))
+      return
+    }
+    // Every hold is full: after a quarter of an hour the greenest man is trained instead.
+    if minutes < 15.0 { return }
+    let! where = -1
+    let! who = -1
+    let! low = 3
+    for let id in 0..self.blds.size() {
+      let b = self.blds.get(id)
+      if b.alive && b.owner == 2 {
+        for let k in 0..b.soldiers.size() {
+          if b.soldiers.get(k) < low {
+            low = b.soldiers.get(k)
+            where = id
+            who = k
+          }
+        }
+      }
+    }
+    if where >= 0 {
+      let b = self.blds.get(where)
+      self.blds.set!(where, Bld(...b, soldiers: b.soldiers.set(who, low + 1)))
+    }
+  }
+
+  // Whether the enemy could raise a hold at a node.
+  func foeSpot(n: Int) -> Bool {
+    if n < 0 || self.owner.get(n) == 1 || self.road.get(n) != 0 || !self.green(n) || self.slope(n) > 0.34 { return false }
+    let o = self.obj.get(n)
+    if o != oNone && o != oTree { return false }
+    let f = near(n, 1)
+    if f < 0 || self.owner.get(f) == 1 || self.road.get(f) != 0 || !self.dry(f) { return false }
+    let of = self.obj.get(f)
+    if of != oNone && of != oTree { return false }
+    for let b in self.blds {
+      if b.alive && distance(b.node, n) < 4.5 { return false }
+    }
+    true
+  }
+
+  func foeBuild!() -> Unit {
+    let minutes = self.time / 60.0
+    if self.enemies() >= 2 + self.level + (minutes / 7.0).toInt().min(5) { return }
+    let home = self.blds.get(0).node
+    let! src = -1
+    for let id in 0..self.blds.size() {
+      let b = self.blds.get(id)
+      if b.alive && b.owner == 2 && b.soldiers.size() >= 2 && (src < 0 || distance(b.node, home) < distance(self.blds.get(src).node, home)) { src = id }
+    }
+    if src < 0 { return }
+    let from = self.blds.get(src)
+    let! spot = -1
+    for let n in self.around(from.node, 10.0) {
+      if distance(n, from.node) >= 5.5 && distance(n, home) > 8.0 && (spot < 0 || distance(n, home) < distance(spot, home)) && self.foeSpot(n) { spot = n }
+    }
+    if spot < 0 || distance(spot, home) >= distance(from.node, home) { return }
+    let rank = from.soldiers.get(0)
+    self.blds.set!(src, Bld(...from, soldiers: from.soldiers.slice(1, from.soldiers.size())))
+    self.found!(spot, if self.enemies() % 2 == 1 { data.tower } else { data.guard }, 2, [rank])
+    self.claimLand!()
+    self.routes = [:]
+    self.dirty = dAll
+    self.say!("Rozbójnicy wznieśli nową warownię bliżej osady.")
+  }
+
+  // A raid goes from one hold against the post that is easiest to take, and only when the
+  // raiders are a match for its garrison: else the hold waits and gathers men.
+  func foeRaid!() -> Unit {
+    let minutes = self.time / 60.0
+    let most = (((minutes - 6.0) / 8.0).toInt() + self.level - 1).clamp(1, 6)
+    let! posts = 0
+    for let b in self.blds {
+      if b.alive && b.owner == 1 && b.done && data.isArmy(b.kind) && b.soldiers.size() > 0 { posts += 1 }
+    }
+    let! src = -1
+    let! aim = -1
+    let! least = 1000000.0
+    for let id in 0..self.blds.size() {
+      let b = self.blds.get(id)
+      let spare = b.soldiers.size() - (if b.kind == data.fort { 2 } else { 1 })
+      if b.alive && b.owner == 2 && spare > 0 {
+        let many = spare.min(most)
+        for let t in 0..self.blds.size() {
+          let target = self.blds.get(t)
+          let castle = target.kind == data.castle
+          let open = target.alive && target.owner == 1 && target.done && (data.isArmy(target.kind) || (castle && posts == 0)) && distance(b.node, target.node) <= 26.0
+          if open {
+            let guards = target.soldiers.size() + (if castle { self.idle.min(8) } else { 0 })
+            let score = guards.toFloat() * 3.0 + distance(b.node, target.node) * 0.25 - many.toFloat()
+            if many * 5 >= guards * 3 && score < least {
+              least = score
+              src = id
+              aim = t
+            }
+          }
+        }
+      }
+    }
+    if src < 0 { return }
+    let from = self.blds.get(src)
+    let target = self.blds.get(aim)
+    let path = self.walkPath(self.flags.get(from.flag).node, self.flags.get(target.flag).node, 0.0)
+    if path.size() == 0 { return }
+    let many = (from.soldiers.size() - (if from.kind == data.fort { 2 } else { 1 })).min(most)
+    let ranked = from.soldiers.sortedBy(r => r.toFloat())
+    let stay = ranked.size() - many
+    self.blds.set!(src, Bld(...from, soldiers: ranked.slice(0, stay)))
+    for let k in 0..many {
+      let man = self.manAt!(raider, from.node, src, [from.node].concat(path), -1, ranked.get(stay + k))
+      self.men.set!(man, Man(...self.men.get(man), aim: aim, side: 2, wait: k.toFloat() * 1.6, inside: true))
+    }
+    self.say!("Rozbójnicy ruszyli na: ${kinds.get(target.kind).name}! Napastników: ${many}.")
+  }
+
+  func foe!(dt: Float) -> Unit {
+    let minutes = self.time / 60.0
+    self.foeRecruit -= dt
+    if self.foeRecruit <= 0.0 {
+      self.foeRecruit = math.max(70.0, 140.0 - minutes * 2.0) * self.harsh()
+      self.foeEnlist!()
+    }
+    self.foeGrow -= dt
+    if self.foeGrow <= 0.0 {
+      self.foeGrow = 270.0 * self.harsh()
+      self.foeBuild!()
+    }
+    self.foeRaid -= dt
+    if self.foeRaid <= 0.0 {
+      self.foeRaid = math.max(80.0, 180.0 - minutes * 2.5) * self.harsh()
+      self.foeRaid!()
+    }
+  }
+
+  func stepBld!(id: Int, dt: Float) -> Unit {
+    let b = self.blds.get(id)
+    if !b.alive { return }
+    if !self.plays(b.owner) {
+      self.duel!(id, dt)
+      return
+    }
+    let about = kinds.get(b.kind)
+    if !b.done {
+      if b.builder != 2 { return }
+      if b.busy > 0.0 {
+        self.blds.set!(id, Bld(...b, busy: b.busy - dt))
+        return
+      }
+      if b.usedPlanks + b.usedStones >= about.planks + about.stones {
+        self.finish!(id)
+        return
+      }
+      if b.usedPlanks < about.planks && b.stock.get(data.plank) > 0 {
+        self.blds.set!(id, Bld(...b, usedPlanks: b.usedPlanks + 1, busy: 3.2, stock: b.stock.set(data.plank, b.stock.get(data.plank) - 1)))
+        return
+      }
+      if b.usedStones < about.stones && b.stock.get(data.stone) > 0 {
+        self.blds.set!(id, Bld(...b, usedStones: b.usedStones + 1, busy: 3.2, stock: b.stock.set(data.stone, b.stock.get(data.stone) - 1)))
+      }
+      return
+    }
+    if about.time > 0.0 && b.worker == 2 { self.produce!(id, dt) }
+    if data.isArmy(b.kind) && b.stock.get(data.coin) > 0 {
+      let! lowest = -1
+      for let k in 0..b.soldiers.size() {
+        if b.soldiers.get(k) < 3 && (lowest < 0 || b.soldiers.get(k) < b.soldiers.get(lowest)) { lowest = k }
+      }
+      if lowest >= 0 {
+        self.blds.set!(id, Bld(...b, stock: b.stock.set(data.coin, b.stock.get(data.coin) - 1), soldiers: b.soldiers.set(lowest, b.soldiers.get(lowest) + 1)))
+      }
+    }
+    // The enemy's raiders are met at the door.
+    if data.isArmy(b.kind) || b.kind == data.castle { self.duel!(id, dt) }
+  }
+
+  // The fraction of a building site that stands.
+  pub func built(b: Bld) -> Float {
+    if b.done { return 1.0 }
+    let about = kinds.get(b.kind)
+    let all = (about.planks + about.stones).max(1).toFloat()
+    math.clamp(((b.usedPlanks + b.usedStones).toFloat() - b.busy / 3.2) / all, 0.0, 1.0)
+  }
+
+  // --- who is sent where, a few times a second ---
+
+  func dispatch!() -> Unit {
+    self.turn += 1
+    for let f in 0..self.flags.size() {
+      if self.flags.get(f).alive {
+        for let g in self.flags.get(f).goods {
+          let good = self.goods.get(g)
+          if good.alive && good.next < 0 && !good.taken { self.route!(g) }
+        }
+      }
+    }
+    let size = self.blds.size()
+    for let id in 0..size {
+      if self.blds.get(id).alive && self.plays(self.blds.get(id).owner) && self.blds.get(id).out.size() > 0 { self.sendOut!(id) }
+    }
+    let! sent: Array<Int> = []
+    for let pass in 0..2 {
+      for let k in 0..size {
+        let id = (k + self.turn) % size
+        let b = self.blds.get(id)
+        if b.alive && self.plays(b.owner) && b.done == (pass == 1) {
+          if !b.done {
+            if self.wants(id, data.plank) > 0 { self.supply!(id, data.plank, sent!) }
+            if self.wants(id, data.stone) > 0 { self.supply!(id, data.stone, sent!) }
+          } else {
+            for let kind in kinds.get(b.kind).needs {
+              if self.wants(id, kind) > 0 { self.supply!(id, kind, sent!) }
+            }
+            if data.isArmy(b.kind) && self.wants(id, data.coin) > 0 { self.supply!(id, data.coin, sent!) }
+          }
+        }
+      }
+    }
+    for let id in 0..size {
+      let b = self.blds.get(id)
+      if b.alive && self.plays(b.owner) {
+        let about = kinds.get(b.kind)
+        if !b.done && b.builder == 0 && self.idleOf(b.owner) > 0 {
+          let path = self.wayFromStore!(b.flag)
+          if path.size() > 0 {
+            self.manAt!(builder, path.get(0), id, path.append(b.node), -1, -1, side: b.owner)
+            self.idle!(b.owner, -1)
+            self.blds.set!(id, Bld(...b, builder: 1))
+          }
+        }
+        let staffed = data.isStore(b.kind) || data.isArmy(b.kind)
+        if b.done && b.worker == 0 && !staffed && self.idleOf(b.owner) > 0 {
+          let path = self.wayFromStore!(b.flag)
+          if path.size() > 0 {
+            self.manAt!(worker, path.get(0), id, path.append(b.node), b.kind, -1, side: b.owner)
+            self.idle!(b.owner, -1)
+            self.blds.set!(id, Bld(...b, worker: 1))
+          }
+        }
+        if b.done && data.isArmy(b.kind) && b.soldiers.size() + b.marching < about.soldiers {
+          let castle = self.homeOf(b.owner)
+          let home = self.blds.get(castle)
+          if home.soldiers.size() > 0 && self.linked!(home.flag, b.flag) {
+            let path = self.flagPath!(home.flag, b.flag)
+            let rank = home.soldiers.get(home.soldiers.size() - 1)
+            self.blds.set!(castle, Bld(...home, soldiers: home.soldiers.dropLast()))
+            self.manAt!(recruit, home.node, id, [home.node].concat(path).append(b.node), -1, rank, side: b.owner)
+            let now = self.blds.get(id)
+            self.blds.set!(id, Bld(...now, marching: now.marching + 1))
+          }
+        }
+      }
+    }
+    for let r in 0..self.roads.size() {
+      let road = self.roads.get(r)
+      let side = if road.alive { self.flags.get(road.a).owner } else { 1 }
+      if road.alive && road.man < 0 && self.plays(side) && self.idleOf(side) > 0 {
+        let path = self.wayFromStore!(road.a)
+        if path.size() > 0 {
+          let mid = road.path.size() / 2
+          let! way = path
+          for let i in 1..mid + 1 { way.append!(road.path.get(i)) }
+          let man = self.manAt!(carrier, path.get(0), r, way, -1, -1, side: side)
+          self.idle!(side, -1)
+          self.roads.set!(r, Road(...road, man: man, called: true))
+        }
+      }
+    }
+  }
+
+  func growth!() -> Unit {
+    let! still: Array<Int> = []
+    for let n in self.growing {
+      let o = self.obj.get(n)
+      let age = self.objv.get(n) % 10
+      if (o == oTree || o == oCrop) && age < 3 {
+        if self.rand!(100) < (if o == oTree { 9 } else { 11 }) {
+          self.objv.set!(n, self.objv.get(n) + 1)
+          self.dirty = self.dirty | (if o == oTree { dTrees } else { dCrops })
+          if age + 1 < 3 { still.append!(n) }
+        } else {
+          still.append!(n)
+        }
+      }
+    }
+    self.growing = still
+  }
+
+  // What the castle does by itself: settlers come, and men with a sword, a shield and a beer turn soldiers.
+  func castle!(dt: Float) -> Unit {
+    self.arrive -= dt
+    if self.arrive <= 0.0 {
+      self.arrive = 14.0
+      for let side in [1, 2] {
+        if self.plays(side) && self.idleOf(side) < 10 + 3 * self.rankOf(side) { self.idle!(side, if self.rankOf(side) >= 3 { 2 } else { 1 }) }
+      }
+    }
+    self.enlist -= dt
+    if self.enlist <= 0.0 {
+      self.enlist = 5.0
+      for let id in 0..self.blds.size() {
+        let b = self.blds.get(id)
+        let ready = b.alive && b.done && self.plays(b.owner) && data.isStore(b.kind) && self.idleOf(b.owner) > 0 && b.stock.get(data.sword) > 0 && b.stock.get(data.shield) > 0 && b.stock.get(data.beer) > 0
+        if ready {
+          let! stock = b.stock
+          for let k in [data.sword, data.shield, data.beer] { stock.set!(k, stock.get(k) - 1) }
+          self.blds.set!(id, Bld(...b, stock: stock))
+          let castle = self.homeOf(b.owner)
+          let home = self.blds.get(castle)
+          self.blds.set!(castle, Bld(...home, soldiers: home.soldiers.append(if self.rankOf(b.owner) >= 4 { 1 } else { 0 })))
+          self.idle!(b.owner, -1)
+          self.tell!(b.owner, "Nowy żołnierz wstąpił do wojska.")
+        }
+      }
+    }
+  }
+
+  // --- fame, ranks and what they bring ---
+
+  pub func rankOf(side: Int) -> Int { self.rank.at(side) ?? 0 }
+
+  pub func fameOf(side: Int) -> Int { self.fame.at(side) ?? 0 }
+
+  // How long work takes on a side, against the usual.
+  func pace(side: Int) -> Float {
+    let r = self.rankOf(side)
+    match {
+      when r >= 5 => 0.8
+      when r >= 2 => 0.9
+      _ => 1.0
+    }
+  }
+
+  // How much longer the robbers wait between what they do.
+  func harsh() -> Float {
+    match self.level {
+      0 => 1.5
+      2 => 0.7
+      _ => 1.0
+    }
+  }
+
+  // A new game: the robbers as hard as asked, the treasures hidden.
+  func begun!() -> Unit {
+    self.foeRaid = self.foeRaid * self.harsh()
+    self.hide!()
+  }
+
+  // Great news, shown big.
+  func shout!(side: Int, title: String, words: String) -> Unit {
+    if side == 2 {
+      self.loud2.append!("${title}|${words}")
+      if self.loud2.size() > 4 { self.loud2 = self.loud2.slice(self.loud2.size() - 4, self.loud2.size()) }
+    } else {
+      self.loud.append!("${title}|${words}")
+      if self.loud.size() > 4 { self.loud = self.loud.slice(self.loud.size() - 4, self.loud.size()) }
+    }
+    self.tell!(side, "${title} ${words}")
+  }
+
+  // The great news since the last time, for the player at this computer.
+  pub func shouted!() -> Array<String> {
+    if self.me == 2 {
+      let all = self.loud2
+      self.loud2 = []
+      return all
+    }
+    let all = self.loud
+    self.loud = []
+    all
+  }
+
+  func gain!(side: Int, points: Int) -> Unit {
+    if !self.plays(side) || points <= 0 { return }
+    while self.fame.size() < 3 { self.fame.append!(0) }
+    while self.rank.size() < 3 { self.rank.append!(0) }
+    self.fame.set!(side, self.fameOf(side) + points)
+    while self.rankOf(side) < 5 && self.fameOf(side) >= data.rankFame.get(self.rankOf(side) + 1) {
+      let r = self.rankOf(side) + 1
+      self.rank.set!(side, r)
+      self.give!(side, data.plank, 6 + 3 * r)
+      self.give!(side, data.stone, 4 + 2 * r)
+      self.idle!(side, 3)
+      self.shout!(side, "Awans: ${data.rankNames.get(r)}!", "${data.rankPerks.get(r)} W darze: ${6 + 3 * r} desek, ${4 + 2 * r} kamieni i 3 osadników.")
+    }
+  }
+
+  // A good was made: fame for it, and a count for the contracts.
+  func earned!(side: Int, kind: Int) -> Unit {
+    if kind < 0 || kind >= data.goodCount { return }
+    self.gain!(side, data.worth.get(kind))
+    if side == 1 {
+      while self.output.size() < data.goodCount { self.output.append!(0) }
+      self.output.set!(kind, self.output.get(kind) + 1)
+    }
+  }
+
+  pub func madeOf(kind: Int) -> Int { self.output.at(kind) ?? 0 }
+
+  // Goods put into a side's castle.
+  func give!(side: Int, kind: Int, many: Int) -> Unit {
+    let at = self.homeOf(side)
+    let home = self.blds.get(at)
+    if !home.alive || home.owner != side { return }
+    self.blds.set!(at, Bld(...home, stock: home.stock.set(kind, home.stock.get(kind) + many)))
+  }
+
+  // Goods taken out of a side's stores, the castle first; false when there are not so many.
+  func pay!(side: Int, kind: Int, many: Int) -> Bool {
+    if self.totalOf(side, kind) < many { return false }
+    let! left = many
+    let first = self.homeOf(side)
+    let order = [first].concat(Array.generate(self.blds.size(), k => k).filter(k => k != first))
+    for let id in order {
+      let b = self.blds.get(id)
+      if left > 0 && b.alive && b.done && b.owner == side && data.isStore(b.kind) {
+        let take = b.stock.get(kind).min(left)
+        if take > 0 {
+          self.blds.set!(id, Bld(...b, stock: b.stock.set(kind, b.stock.get(kind) - take)))
+          left -= take
+        }
+      }
+    }
+    true
+  }
+
+  func food(side: Int) -> Int { self.totalOf(side, data.fish) + self.totalOf(side, data.bread) }
+
+  // Food paid in fish first, then in bread.
+  func payFood!(side: Int, many: Int) -> Bool {
+    if self.food(side) < many { return false }
+    let fish = self.totalOf(side, data.fish).min(many)
+    let paid = self.pay!(side, data.fish, fish) && self.pay!(side, data.bread, many - fish)
+    paid
+  }
+
+  // Soldiers of a rank who join the castle.
+  func hire!(side: Int, many: Int, rank: Int) -> Unit {
+    let at = self.homeOf(side)
+    let home = self.blds.get(at)
+    if !home.alive { return }
+    self.blds.set!(at, Bld(...home, soldiers: home.soldiers.concat(Array.filled(many, rank))))
+  }
+
+  // --- treasures ---
+
+  // Treasures put on the land, away from the castles, apart from each other.
+  func hide!() -> Unit {
+    self.hid = true
+    let! put: Array<Int> = []
+    let homes = if self.versus() { [self.blds.get(0).node, self.blds.get(self.homeOf(2)).node] } else { [self.blds.get(0).node] }
+    let! tries = 0
+    while put.size() < 8 && tries < 5000 {
+      tries += 1
+      let n = self.rand!(grid.count)
+      let kind = self.land.kind.get(n)
+      let holder = self.owner.get(n)
+      // The first lies just past the border, so it is found soon.
+      let near = put.size() > 0 || tries > 1500 || homes.all(h => distance(h, n) < 15.0)
+      let fine = near && kind != grid.water && kind != grid.snow && self.high(n) > grid.sea + 0.05 && self.obj.get(n) == oNone && !self.plays(holder) && homes.all(h => distance(h, n) > 12.0) && !put.any(p => distance(p, n) < 10.0)
+      if fine { put.append!(n) }
+    }
+    self.hoards = put
+    self.dirty = self.dirty | dBorders
+  }
+
+  func unearth!(side: Int, n: Int) -> Unit {
+    let what = self.rand!(6)
+    let words = match what {
+      0 => {
+        self.give!(side, data.plank, 12)
+        self.give!(side, data.stone, 8)
+        "Porzucony wóz kupiecki: 12 desek i 8 kamieni."
+      }
+      1 => {
+        self.idle!(side, 5)
+        "Zagubieni osadnicy dołączają do osady: 5 osadników."
+      }
+      2 => {
+        self.give!(side, data.coin, 5)
+        self.give!(side, data.goldOre, 3)
+        "Skrzynia złota: 5 monet i 3 bryłki rudy złota."
+      }
+      3 => {
+        self.hire!(side, 2, 1)
+        "Kurhan wojowników: 2 kaprali staje pod Twoim sztandarem."
+      }
+      4 => {
+        self.give!(side, data.fish, 8)
+        self.give!(side, data.bread, 6)
+        "Ukryta spiżarnia: 8 ryb i 6 bochenków chleba."
+      }
+      _ => {
+        self.give!(side, data.iron, 5)
+        self.give!(side, data.coal, 5)
+        "Kuźnia w ruinach: 5 sztab żelaza i 5 worków węgla."
+      }
+    }
+    self.fx.append!(Fx(1, xOf(n), zOf(n)))
+    while self.found.size() < 3 { self.found.append!(0) }
+    self.found.set!(side, self.found.get(side) + 1)
+    self.shout!(side, "Skarb!", words)
+    self.gain!(side, 40)
+  }
+
+  // --- contracts ---
+
+  // The good a contract asks for, how many, how many are made, and the seconds left.
+  pub func dealDone() -> Int { (self.madeOf(self.dealKind) - self.dealBase).max(0) }
+
+  pub func giftWords(gift: Int) -> String {
+    match gift {
+      0 => "3 osadników"
+      1 => "10 desek"
+      2 => "8 kamieni"
+      _ => "3 monety"
+    }
+  }
+
+  pub func dealFame() -> Int { self.dealNeed * data.worth.get(self.dealKind.clamp(0, data.goodCount - 1)) * 2 + 15 }
+
+  func contract!(dt: Float) -> Unit {
+    if self.dealKind >= 0 {
+      if self.dealDone() >= self.dealNeed {
+        let fame = self.dealFame()
+        match self.dealGift {
+          0 => self.idle!(1, 3)
+          1 => self.give!(1, data.plank, 10)
+          2 => self.give!(1, data.stone, 8)
+          _ => self.give!(1, data.coin, 3)
+        }
+        self.deals += 1
+        self.dealKind = -1
+        self.nextDeal = 45.0
+        self.shout!(1, "Zlecenie wykonane!", "Nagroda: ${fame} sławy i ${self.giftWords(self.dealGift)}.")
+        self.gain!(1, fame)
+        return
+      }
+      self.dealLeft -= dt
+      if self.dealLeft <= 0.0 {
+        self.dealKind = -1
+        self.nextDeal = 45.0
+        self.say!("Zlecenie przepadło: nie zdążono na czas.")
+      }
+      return
+    }
+    self.nextDeal -= dt
+    if self.nextDeal > 0.0 { return }
+    // Only what the settlement can make now is asked for.
+    let! makers: Array<Int> = Array.filled(data.goodCount, 0)
+    for let b in self.blds {
+      let makes = kinds.get(b.kind).makes
+      if b.alive && b.done && b.owner == 1 && makes >= 0 { makers.set!(makes, makers.get(makes) + 1) }
+    }
+    let goods = Array.generate(data.goodCount, k => k).filter(k => makers.get(k) > 0)
+    if goods.size() == 0 {
+      self.nextDeal = 20.0
+      return
+    }
+    let good = goods.get(self.rand!(goods.size()))
+    let each = match data.worth.get(good) {
+      1 => 7
+      2 => 5
+      3 => 4
+      _ => 3
+    }
+    self.dealKind = good
+    self.dealNeed = (makers.get(good).min(3) * each + self.deals / 2).clamp(3, 30)
+    self.dealBase = self.madeOf(good)
+    self.dealTime = 300.0
+    self.dealLeft = 300.0
+    self.dealGift = self.rand!(4)
+    self.say!("Nowe zlecenie: ${data.goodNames.get(good)} (${self.dealNeed}) w 5 minut.")
+  }
+
+  pub func score!() -> Unit { self.scored = true }
+
+  // The player gives up the contract.
+  pub func dropDeal!() -> Unit {
+    if self.dealKind < 0 { return }
+    self.dealKind = -1
+    self.nextDeal = 60.0
+  }
+
+  // --- events ---
+
+  // What the merchant offers, by the event's argument: give a good, get another.
+  func trade() -> Array<Int> {
+    match self.eventArg % 4 {
+      0 => [data.plank, 8, data.iron, 3]
+      1 => [data.stone, 10, data.coal, 4]
+      2 => [data.log, 10, data.coin, 2]
+      _ => [data.fish, 6, data.beer, 3]
+    }
+  }
+
+  func castleSoldiers() -> Int { self.blds.get(0).soldiers.size() }
+
+  // Whether an event makes sense now.
+  func fits(e: Int) -> Bool {
+    match e {
+      3 => self.enemies() > 0 && self.time > 420.0
+      6 => self.food(1) >= 6
+      8 => self.castleSoldiers() > 0
+      _ => true
+    }
+  }
+
+  pub func card() -> Option<Card> {
+    if self.event < 0 || self.me != 1 { return None }
+    let names = data.goodNames
+    let t = self.trade()
+    let card = match self.event {
+      0 => cardOf("Kupiec z zamorza", "U brzegu zacumował statek kupiecki. Kupiec chętnie dobije targu.", ["Wymień: ${t.get(1)} × ${names.get(t.get(0))} za ${t.get(3)} × ${names.get(t.get(2))}", "Odpraw kupca"], [self.totalOf(1, t.get(0)) >= t.get(1), true])
+      1 => cardOf("Wędrowcy", "Grupa wędrowców prosi o dach nad głową i strawę.", ["Przyjmij ich: 5 jedzenia za 4 osadników", "Odpraw ich"], [self.food(1) >= 5, true])
+      2 => cardOf("Wędrowny bard", "Bard ułoży pieśń o Twojej osadzie, jeśli go ugościsz. Taka sława niesie się daleko.", ["Ugość go: 3 piwa za 70 sławy", "Odmów"], [self.totalOf(1, data.beer) >= 3, true])
+      3 => cardOf("Posłaniec rozbójników", "Rozbójnicy żądają daniny. W zamian obiecują spokój.", ["Zapłać 12 kamieni: 5 minut spokoju", "Odmów: 40 sławy za odwagę, ale napad przyjdzie wkrótce"], [self.totalOf(1, data.stone) >= 12, true])
+      4 => cardOf("Urodzaj", "Słońce i deszcz w sam raz: pola i wody obrodziły.", ["Do spichrza! (8 zboża i 6 ryb)"], [true])
+      5 => cardOf("Najemnicy", "Dwóch zaprawionych w boju najemników szuka służby.", ["Zatrudnij za 3 monety: 2 kaprali", "Zatrudnij za 8 jedzenia: 2 szeregowych", "Odpraw ich"], [self.totalOf(1, data.coin) >= 3, self.food(1) >= 8, true])
+      6 => cardOf("Szczury w spichlerzu", "Szczury dobrały się do zapasów jedzenia!", ["Wynajmij szczurołapa za 2 monety", "Trudno: przepadnie 6 jedzenia"], [self.totalOf(1, data.coin) >= 2, true])
+      7 => cardOf("Wichura", "Nocna wichura powaliła drzewa wokół osady. Drewno leży i czeka.", ["Zbierz je (10 pni)"], [true])
+      8 => cardOf("Mistrz miecza", "Słynny szermierz może przeszkolić żołnierzy, którzy czekają w kasztelu.", ["Zapłać 4 monety: 3 żołnierzy awansuje", "Podziękuj mu"], [self.totalOf(1, data.coin) >= 4, true])
+      _ => cardOf("Jarmark", "Okoliczni chłopi chcą urządzić jarmark w Twojej osadzie.", ["Urządź go: 4 chleba i 2 piwa za 50 sławy i 3 osadników", "Nie tym razem"], [self.totalOf(1, data.bread) >= 4 && self.totalOf(1, data.beer) >= 2, true])
+    }
+    Some(card)
+  }
+
+  func events!(dt: Float) -> Unit {
+    if self.event >= 0 {
+      self.eventLeft -= dt
+      if self.eventLeft <= 0.0 {
+        // Nobody chose: what costs nothing happens.
+        let last = (self.card().map(c => c.choices.size()) ?? 1) - 1
+        self.decide!(last)
+      }
+      return
+    }
+    if self.time < 240.0 { return }
+    self.nextEvent -= dt
+    if self.nextEvent > 0.0 { return }
+    self.nextEvent = 200.0 + self.rand!(160).toFloat()
+    let! e = self.rand!(10)
+    let! tries = 0
+    while (e == self.lastEvent || !self.fits(e)) && tries < 8 {
+      e = self.rand!(10)
+      tries += 1
+    }
+    if e == self.lastEvent || !self.fits(e) { return }
+    self.event = e
+    self.lastEvent = e
+    self.eventArg = self.rand!(4)
+    self.eventLeft = 75.0
+  }
+
+  // The player's choice in the event shown; nothing when it cannot be paid for.
+  pub func decide!(choice: Int) -> Unit {
+    if self.event < 0 { return }
+    let card = self.card() ?? Card()
+    if choice < 0 || choice >= card.can.size() || !card.can.get(choice) { return }
+    let e = self.event
+    self.event = -1
+    let t = self.trade()
+    let last = choice == card.choices.size() - 1
+    match e {
+      0 => {
+        if !last && self.pay!(1, t.get(0), t.get(1)) {
+          self.give!(1, t.get(2), t.get(3))
+          self.say!("Targ dobity: ${t.get(3)} × ${data.goodNames.get(t.get(2))} trafia do kasztelu.")
+        }
+      }
+      1 => {
+        if !last && self.payFood!(1, 5) {
+          self.idle!(1, 4)
+          self.say!("Wędrowcy osiedlili się w kasztelu.")
+        }
+      }
+      2 => {
+        if !last && self.pay!(1, data.beer, 3) {
+          self.shout!(1, "Pieśń o osadzie", "Bard rozsławił Twoje imię: 70 sławy.")
+          self.gain!(1, 70)
+        }
+      }
+      3 => {
+        if !last {
+          if self.pay!(1, data.stone, 12) {
+            self.foeRaid += 300.0
+            self.say!("Rozbójnicy wzięli daninę. Na jakiś czas będzie spokój.")
+          }
+        } else {
+          self.foeRaid = math.min(self.foeRaid, 45.0)
+          self.say!("Rozbójnicy odeszli z pogróżkami. Szykuj obronę!")
+          self.gain!(1, 40)
+        }
+      }
+      4 => {
+        self.give!(1, data.grain, 8)
+        self.give!(1, data.fish, 6)
+      }
+      5 => {
+        match choice {
+          0 => {
+            if self.pay!(1, data.coin, 3) { self.hire!(1, 2, 1) }
+          }
+          1 => {
+            if self.payFood!(1, 8) { self.hire!(1, 2, 0) }
+          }
+          _ => {}
+        }
+        if !last { self.say!("Najemnicy czekają w kasztelu na rozkazy.") }
+      }
+      6 => {
+        if !last {
+          let paid = self.pay!(1, data.coin, 2)
+          self.say!("Szczurołap uratował zapasy.")
+        } else {
+          let lost = self.payFood!(1, self.food(1).min(6))
+          self.say!("Szczury zjadły część zapasów jedzenia.")
+        }
+      }
+      7 => self.give!(1, data.log, 10)
+      8 => {
+        if !last && self.pay!(1, data.coin, 4) {
+          let home = self.blds.get(0)
+          let! ranks = home.soldiers.sorted()
+          for let k in 0..ranks.size().min(3) { ranks.set!(k, (ranks.get(k) + 1).min(3)) }
+          self.blds.set!(0, Bld(...home, soldiers: ranks))
+          self.say!("Żołnierze w kasztelu awansowali.")
+        }
+      }
+      _ => {
+        if !last && self.pay!(1, data.bread, 4) && self.pay!(1, data.beer, 2) {
+          self.idle!(1, 3)
+          self.shout!(1, "Jarmark!", "Wesoła zabawa ściągnęła 3 nowych osadników i 50 sławy.")
+          self.gain!(1, 50)
+        }
+      }
+    }
+  }
+
+  pub func step!(dt: Float) -> Unit {
+    self.time += dt
+    for let i in 0..self.men.size() { self.stepMan!(i, dt) }
+    for let id in 0..self.blds.size() { self.stepBld!(id, dt) }
+    self.castle!(dt)
+    if self.mode == 0 && !self.won && !self.lost {
+      self.foe!(dt)
+      self.events!(dt)
+      self.contract!(dt)
+    }
+    if !self.hid { self.hide!() }
+    self.tick -= dt
+    if self.tick <= 0.0 {
+      self.tick = 0.4
+      self.dispatch!()
+    }
+    self.grow -= dt
+    if self.grow <= 0.0 {
+      self.grow = 2.0
+      self.growth!()
+    }
+    if self.fx.size() > 0 {
+      let! kept: Array<Fx> = []
+      for let f in self.fx {
+        if f.age + dt < 2.2 { kept.append!(Fx(...f, age: f.age + dt)) }
+      }
+      self.fx = kept
+    }
+  }
+
+  // --- war ---
+
+  // How many soldiers could be sent against a building: all but one of each of the player's posts near it.
+  pub func ready(target: Int) -> Int {
+    let t = self.blds.get(target)
+    let! sum = 0
+    for let b in self.blds {
+      if b.alive && b.done && b.owner == self.me && data.isArmy(b.kind) && distance(b.node, t.node) <= 18.0 { sum += (b.soldiers.size() - 1).max(0) }
+    }
+    sum
+  }
+
+  // Sends soldiers from the nearest posts; how many went.
+  pub func attack!(target: Int, many: Int) -> Int {
+    if target < 0 || target >= self.blds.size() { return 0 }
+    let t = self.blds.get(target)
+    if !t.alive || t.owner == self.me || !t.done || !(data.isArmy(t.kind) || t.kind == data.castle) { return 0 }
+    let goal = self.flags.get(t.flag).node
+    let! went = 0
+    for let k in 0..many {
+      let! from = -1
+      let! bestGap = 1000000.0
+      for let i in 0..self.blds.size() {
+        let b = self.blds.get(i)
+        let near = b.alive && b.done && b.owner == self.me && data.isArmy(b.kind) && b.soldiers.size() > 1 && distance(b.node, t.node) <= 18.0
+        if near && distance(b.node, t.node) < bestGap {
+          from = i
+          bestGap = distance(b.node, t.node)
+        }
+      }
+      if from >= 0 {
+        let b = self.blds.get(from)
+        let path = self.walkPath(self.flags.get(b.flag).node, goal, 0.0)
+        if path.size() > 0 {
+          let best = b.soldiers.max() ?? 0
+          let at = b.soldiers.indexWhere(r => r == best) ?? 0
+          let! rest: Array<Int> = []
+          for let j in 0..b.soldiers.size() {
+            if j != at { rest.append!(b.soldiers.get(j)) }
+          }
+          self.blds.set!(from, Bld(...b, soldiers: rest))
+          let man = self.manAt!(raider, b.node, from, [b.node].concat(path), -1, best, side: self.me)
+          self.men.set!(man, Man(...self.men.get(man), aim: target))
+          went += 1
+        }
+      }
+    }
+    if went > 0 { self.raids += 1 }
+    went
+  }
+
+  // What a building is busy with, for the player to read.
+  pub func status(id: Int) -> String {
+    let b = self.blds.get(id)
+    let about = kinds.get(b.kind)
+    if b.owner != self.me { return if data.isArmy(b.kind) || b.kind == data.castle { "Należy do wroga. Załoga: ${b.soldiers.size() + (if b.duel >= 0 { 1 } else { 0 })}." } else { "Należy do wroga." } }
+    if !b.done {
+      return match {
+        when b.builder == 0 && self.idleOf(b.owner) == 0 => "Brak wolnych osadników: budowniczy przyjdzie, gdy ktoś się zwolni."
+        when b.builder == 0 => "Czeka na drogę: budowniczy musi tu dojść z kasztelu."
+        when b.builder == 1 => "Budowniczy jest w drodze."
+        when b.busy > 0.0 => "Budowa trwa."
+        _ => "Budowniczy czeka na deski i kamień."
+      }
+    }
+    if data.isArmy(b.kind) {
+      return if b.soldiers.size() == 0 { "Czeka na pierwszego żołnierza z kasztelu." } else { "Załoga: ${b.soldiers.size()} z ${about.soldiers}." }
+    }
+    if data.isStore(b.kind) { return "Skład towarów." }
+    match {
+      when b.worker == 0 => "Czeka na pracownika (potrzebna droga do kasztelu)."
+      when b.worker == 1 => "Pracownik jest w drodze."
+      when b.note == 3 => "Towar nie ma dokąd trafić: połącz budynek drogą ze składem."
+      when b.note == 1 && data.isMine(b.kind) => "Złoże wyczerpane."
+      when b.note == 1 && b.kind == data.forester => "Brak miejsca na nowe drzewa."
+      when b.note == 1 && b.kind == data.fisher => "Za daleko od wody."
+      when b.note == 1 => "Brak surowca w okolicy."
+      when b.note == 2 => "Czeka na dostawy."
+      when b.note == 4 => "Składy pełne: praca wstrzymana."
+      when b.out.size() >= 2 => "Czeka, aż tragarze odbiorą towar."
+      _ => "Pracuje."
+    }
+  }
+}

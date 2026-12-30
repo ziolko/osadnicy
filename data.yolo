@@ -1,0 +1,128 @@
+// What there is in the game: goods, buildings and what each building does.
+
+// Goods.
+pub let log = 0
+pub let plank = 1
+pub let stone = 2
+pub let grain = 3
+pub let flour = 4
+pub let waterJug = 5
+pub let bread = 6
+pub let fish = 7
+pub let coal = 8
+pub let ironOre = 9
+pub let iron = 10
+pub let sword = 11
+pub let shield = 12
+pub let beer = 13
+pub let goldOre = 14
+pub let coin = 15
+pub let goodCount = 16
+
+pub let goodNames: Array<String> = [
+  "Pnie", "Deski", "Kamień", "Zboże", "Mąka", "Woda", "Chleb", "Ryby", "Węgiel", "Ruda żelaza", "Żelazo", "Miecze", "Tarcze", "Piwo", "Ruda złota", "Monety"
+]
+
+// Buildings.
+pub let castle = 0
+pub let woodcutter = 1
+pub let forester = 2
+pub let quarry = 3
+pub let fisher = 4
+pub let well = 5
+pub let sawmill = 6
+pub let farm = 7
+pub let mill = 8
+pub let bakery = 9
+pub let brewery = 10
+pub let smelter = 11
+pub let armory = 12
+pub let mint = 13
+pub let store = 14
+pub let coalMine = 15
+pub let ironMine = 16
+pub let goldMine = 17
+pub let stoneMine = 18
+pub let guard = 19
+pub let tower = 20
+pub let fort = 21
+pub let kindCount = 22
+
+// How much room a building takes: 1 a hut, 2 a house, 3 a manor, 4 a mine.
+pub struct Kind {
+  name: String
+  size: Int
+  planks: Int
+  stones: Int
+  needs: Array<Int> = []        // goods it works with
+  makes: Int = -1               // the good it gives
+  time: Float = 0.0             // seconds of work for one
+  outdoor: Bool = false         // its worker goes out to work
+  soldiers: Int = 0             // how many soldiers it holds
+  reach: Float = 0.0            // how far its land goes
+  about: String = ""
+  smoke: Bool = false
+}
+
+pub let kinds: Array<Kind> = [
+  Kind("Kasztel", 3, 0, 0, soldiers: 0, reach: 9.5, about: "Serce osady: skład towarów, dom osadników i koszary.", smoke: true),
+  Kind("Chata drwala", 1, 2, 0, makes: log, outdoor: true, about: "Drwal ścina okoliczne drzewa. Pnie trafiają do tartaku."),
+  Kind("Leśniczówka", 1, 2, 0, outdoor: true, about: "Leśniczy sadzi nowe drzewa, by drwalom nie zabrakło pracy."),
+  Kind("Chata kamieniarza", 1, 2, 0, makes: stone, outdoor: true, about: "Kamieniarz łupie głazy leżące w okolicy."),
+  Kind("Chata rybaka", 1, 2, 0, makes: fish, outdoor: true, about: "Rybak łowi w pobliskiej wodzie. Ryby żywią górników."),
+  Kind("Studnia", 1, 2, 0, makes: waterJug, time: 9.0, about: "Woda dla piekarni i browaru."),
+  Kind("Tartak", 2, 2, 2, needs: [log], makes: plank, time: 8.0, about: "Tnie pnie na deski, z których powstaje wszystko inne."),
+  Kind("Farma", 3, 3, 3, makes: grain, outdoor: true, about: "Rolnik sieje i zbiera zboże na okolicznych polach."),
+  Kind("Młyn", 2, 2, 2, needs: [grain], makes: flour, time: 10.0, about: "Miele zboże na mąkę."),
+  Kind("Piekarnia", 2, 2, 2, needs: [flour, waterJug], makes: bread, time: 10.0, about: "Piecze chleb z mąki i wody. Chleb żywi górników.", smoke: true),
+  Kind("Browar", 2, 2, 2, needs: [grain, waterJug], makes: beer, time: 12.0, about: "Warzy piwo. Bez piwa nikt nie zaciągnie się do wojska.", smoke: true),
+  Kind("Huta", 2, 2, 2, needs: [ironOre, coal], makes: iron, time: 12.0, about: "Wytapia żelazo z rudy przy pomocy węgla.", smoke: true),
+  Kind("Zbrojownia", 2, 2, 2, needs: [iron, coal], makes: sword, time: 12.0, about: "Kuje na przemian miecze i tarcze.", smoke: true),
+  Kind("Mennica", 2, 2, 2, needs: [goldOre, coal], makes: coin, time: 14.0, about: "Bije monety, za które żołnierze zdobywają wyższe stopnie.", smoke: true),
+  Kind("Magazyn", 2, 4, 3, about: "Dodatkowy skład: towary nie muszą wędrować aż do kasztelu."),
+  Kind("Kopalnia węgla", 4, 4, 0, needs: [fish, bread], makes: coal, time: 14.0, about: "Wydobywa węgiel. Górnicy muszą jeść."),
+  Kind("Kopalnia żelaza", 4, 4, 0, needs: [fish, bread], makes: ironOre, time: 14.0, about: "Wydobywa rudę żelaza. Górnicy muszą jeść."),
+  Kind("Kopalnia złota", 4, 4, 0, needs: [fish, bread], makes: goldOre, time: 16.0, about: "Wydobywa rudę złota. Górnicy muszą jeść."),
+  Kind("Kopalnia granitu", 4, 4, 0, needs: [fish, bread], makes: stone, time: 12.0, about: "Wydobywa kamień spod góry. Górnicy muszą jeść."),
+  Kind("Strażnica", 1, 2, 1, soldiers: 2, reach: 6.5, about: "Mała placówka wojskowa. Powiększa granice osady."),
+  Kind("Wieża strażnicza", 2, 3, 4, soldiers: 4, reach: 8.5, about: "Murowana wieża. Sięga dalej niż strażnica."),
+  Kind("Twierdza", 3, 4, 7, soldiers: 6, reach: 11.0, about: "Potężna warownia o największym zasięgu.")
+]
+
+// Which ore a mine digs: 0 coal, 1 iron, 2 gold, 3 granite; -1 for what is no mine.
+pub func oreOf(kind: Int) -> Int { if kind >= coalMine && kind <= stoneMine { kind - coalMine } else { -1 } }
+
+pub func isMine(kind: Int) -> Bool { kind >= coalMine && kind <= stoneMine }
+
+pub func isArmy(kind: Int) -> Bool { kind >= guard }
+
+pub func isStore(kind: Int) -> Bool { kind == castle || kind == store }
+
+// The order of the building menu.
+pub let menu: Array<Int> = [
+  woodcutter, forester, quarry, fisher, well, guard, sawmill, mill, bakery, brewery, smelter, armory, mint, store, tower, farm, fort, coalMine, ironMine, goldMine, stoneMine
+]
+
+// How many of a good a building keeps waiting for its work.
+pub let keeps = 4
+// How many goods lie at a flag at most.
+pub let flagRoom = 8
+
+// --- fame ---
+
+// What one good made is worth in fame.
+pub let worth: Array<Int> = [1, 1, 1, 1, 1, 1, 2, 1, 2, 2, 3, 4, 4, 2, 3, 5]
+
+// The ranks a settlement rises through, the fame each needs, and what each brings.
+pub let rankNames: Array<String> = ["Osada", "Wieś", "Gród", "Miasteczko", "Miasto", "Kasztelania"]
+pub let rankFame: Array<Int> = [0, 90, 260, 560, 1000, 1600]
+pub let rankPerks: Array<String> = [
+  "Początek drogi.",
+  "Kasztel mieści więcej osadników: +3 miejsca na każdy stopień.",
+  "Warsztaty i rzemieślnicy pracują o 10% szybciej.",
+  "Osadnicy przybywają do kasztelu dwa razy szybciej.",
+  "Rekruci od razu zostają kapralami.",
+  "Warsztaty i rzemieślnicy pracują o 20% szybciej."
+]
+
+pub let levelNames: Array<String> = ["Łagodna", "Zwykła", "Sroga"]

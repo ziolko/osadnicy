@@ -1,0 +1,954 @@
+// Kasztelania: a settlement to build on an island. Woodcutters, sawmills and quarries feed
+// the builders; flags and roads carry the goods; soldiers push the borders out until the
+// last camp of the enemy falls. The mouse chooses and drags the land, the keys move the camera.
+import std/grant.{Panel, PanelEvent, Stage, Folder, Lines, Clicked, Closed, Dragged, Hovered, Restarting, Changed, Submitted}
+import std/json
+import std/keys.{Held, Input, KeyDown}
+import std/math
+import std/net/stream.{Connection, Listener}
+import std/random
+import std/scene
+import std/task
+import std/ui/item.{Item, el, Drag}
+import data.{kinds}
+import draw.{View, Parts}
+import grid.{near, xOf, zOf}
+import hud.{Chosen, Nothing, Spot, FlagAt, RoadAt, House}
+import link
+import save
+import sim.{Game, Order, newGame, oFlag, oBld, oYard, dRoom}
+
+// In a duel both computers step the game by the same lengths of time.
+let beat: Float = 1.0 / 30.0
+
+enum Next {
+  Did(PanelEvent)
+  Got(Input)
+  Shown(Float)
+}
+
+struct Note {
+  words: String
+  until: Float
+}
+
+struct App {
+  game: Game
+  view: View
+  chosen: Chosen = Nothing
+  speed: Int = 1
+  held: Held = Held()
+  dragging: Bool = false
+  lastX: Float = 0.0
+  lastY: Float = 0.0
+  moved: Float = 0.0
+  tall: Float = 700.0
+  notes: Array<Note> = []
+  clock: Float = 0.0            // seconds the tool has run
+  intro: Bool = true
+  saved: Bool = false           // the game was read from the tool's folder
+  goals: Bool = true
+  sure: Float = -1.0            // until when a second click starts a new game
+  cheered: Bool = false
+  restart: Bool = false
+  level: Int = 1                // how hard the robbers of the next game are
+  best: Array<Int> = [0, 0, 0]  // the fastest victory in minutes, by level; 0 for none
+  record: Bool = false          // this game's victory was the fastest
+  banner: String = ""           // great news shown big, "title|words"
+  bannerUntil: Float = 0.0
+  waiting: Array<String> = []   // great news still to be shown
+  stale: Bool = false           // the marks of what fits where must be made again
+  role: Int = 0                 // 0 a game alone, 1 the host of a duel, 2 its guest
+  address: String = "127.0.0.1" // of the host, as the guest typed it
+  note: String = ""             // how the connection is
+  want: Int = 0                 // asked for: 1 to host, 2 to join, 3 to leave the duel
+  live: Bool = false            // the other player is connected
+  synced: Bool = false          // the guest has the host's game
+  out: Array<String> = []       // lines to send
+  inq: Array<String> = []       // the host's lines the guest has not carried out yet
+  owed: Int = 0                 // steps the host has made and the guest not yet
+  acc: Float = 0.0              // time not yet made into steps
+  ticks: Int = 0
+  fresh: Bool = false           // the land is another: the stage must be made again
+}
+
+// What goes on after the tool starts again: written as JSON when YOLO restarts or closes it.
+struct State {
+  pub game: Option<Game> = None
+  pub view: Option<View> = None
+  pub chosen: Chosen = Nothing
+  pub speed: Int = 1
+  pub intro: Bool = true
+  pub goals: Bool = true
+  pub cheered: Bool = false
+  pub role: Int = 0
+  pub address: String = "127.0.0.1"
+  pub level: Int = 1
+  pub best: Array<Int> = [0, 0, 0]
+  pub record: Bool = false
+}
+
+func stateOf(app: App) -> State {
+  State(game: Some(app.game), view: Some(View(...app.view, hover: -1, path: [])), chosen: app.chosen, speed: app.speed, intro: app.intro, goals: app.goals, cheered: app.cheered, role: app.role, address: app.address, level: app.level, best: app.best, record: app.record)
+}
+
+func viewOf(game: Game) -> View {
+  let home = game.blds.get(game.homeOf(game.me)).node
+  View(xOf(home) - 0.3, zOf(home) + 0.6, wantX: xOf(home) - 0.3, wantZ: zOf(home) + 0.6)
+}
+
+// The same number for the same land.
+func mark(game: Game) -> Float { game.land.high.get(1234) + game.land.high.get(3456) * 3.0 + game.land.high.get(5678) * 7.0 }
+
+// The app with another game in it.
+func next(old: App, game: Game, role: Int) -> App {
+  App(game, viewOf(game), intro: false, goals: old.goals, held: old.held, clock: old.clock, notes: old.notes, role: role, address: old.address, level: old.level, best: old.best)
+}
+
+impl App {
+  // Carries out an order of this player's: at once, or by asking the host for it.
+  func do!(order: Order) -> Bool {
+    let mine = Order(...order, side: self.game.me)
+    if self.role == 2 {
+      if !self.live || !self.synced {
+        self.say!("Brak połączenia z gospodarzem: rozkaz nie został wysłany.")
+        return false
+      }
+      self.out.append!(link.orderLine(mine))
+      return true
+    }
+    if self.role == 1 { self.out.append!(link.orderLine(mine)) }
+    self.game.order!(mine)
+  }
+
+  func flagAt!(n: Int, sorry: String) -> Unit {
+    let done = self.do!(Order(kind: 1, a: n))
+    match {
+      when self.role == 2 => self.cancel!()
+      when done => self.choose!(FlagAt(self.game.objv.get(n)), n)
+      when sorry != "" => self.say!(sorry)
+      _ => {}
+    }
+  }
+
+  // The whole game as a line for the guest.
+  func all() -> String { "S ${json.encode(self.game)}\n" }
+
+  func resend!() -> Unit { self.out.append!(self.all()) }
+
+  func wanted!() -> Unit { self.want = 0 }
+
+  func shown!() -> Unit { self.fresh = false }
+
+  func address!(text: String) -> Unit { self.address = text }
+
+  func guest!() -> Unit {
+    self.role = 2
+    self.intro = false
+    self.synced = false
+    self.live = false
+    self.speed = 1
+    self.cancel!()
+  }
+
+  // A connection began (or the last one is forgotten): the host sends its game.
+  func joined!(open: Bool) -> Unit {
+    self.out = []
+    self.inq = []
+    self.owed = 0
+    self.acc = 0.0
+    self.synced = false
+    if self.role == 1 && open {
+      self.out.append!("V ${link.version}\n")
+      self.resend!()
+      self.say!("Przeciwnik dołączył do pojedynku.")
+    }
+  }
+
+  // What came over the connection, and how the connection is.
+  func heard!(lines: Array<String>, live: Bool, trouble: String) -> Unit {
+    if self.role == 1 && self.live && !live { self.say!("Przeciwnik się rozłączył. Gra czeka na jego powrót.") }
+    self.live = live
+    if self.role == 1 {
+      for let line in lines {
+        match link.orderOf(line) {
+          Some(let order) => {
+            let theirs = Order(...order, side: 2)
+            self.out.append!(link.orderLine(theirs))
+            let done = self.game.order!(theirs)
+          }
+          None => {
+            if line == "R" { self.resend!() }
+          }
+        }
+      }
+      self.note = if live { "Pojedynek: przeciwnik połączony." } else { "Pojedynek założony. Czekam na przeciwnika na porcie ${link.port}; gra stoi." }
+    }
+    if self.role == 2 {
+      if lines.size() > 0 { self.inq = self.inq.concat(lines) }
+      self.note = match {
+        when !live && trouble != "" => "Nie udało się połączyć z ${self.address}: ${trouble}. Ponawiam co 3 s."
+        when !live => "Łączenie z ${self.address}…"
+        when !self.synced => "Połączono, pobieram wyspę…"
+        _ => "Pojedynek: połączono z gospodarzem."
+      }
+    }
+  }
+
+  // What is to be sent now.
+  func outgoing!() -> String {
+    let words = self.out.join("")
+    self.out = []
+    words
+  }
+
+  // The host's game in place of the guest's copy.
+  func load!(text: String) -> Unit {
+    let got: Option<Game> = json.decode(text)
+    match got {
+      Some(let game) => {
+        let same = mark(game) == mark(self.game)
+        self.game = game
+        self.game.as!(2)
+        let old = self.game.told!()
+        let loud = self.game.shouted!()
+        self.owed = 0
+        self.synced = true
+        self.cancel!()
+        if !same {
+          self.fresh = true
+          self.view = viewOf(self.game)
+        }
+      }
+      None => self.say!("Nie udało się odczytać wyspy gospodarza: obie strony muszą mieć tę samą wersję gry.")
+    }
+  }
+
+  // One line of the host's.
+  func line!(line: String) -> Unit {
+    match line.stripPrefix("S ") {
+      Some(let text) => {
+        self.load!(text)
+        return
+      }
+      None => {}
+    }
+    let parts = line.split(" ")
+    let n = (parts.at(1) ?? "").toInt() ?? 0
+    if parts.get(0) == "V" && n != link.version { self.say!("Gospodarz ma inną wersję gry: pojedynek może się rozjeżdżać.") }
+    if !self.synced { return }
+    match link.orderOf(line) {
+      Some(let order) => {
+        let done = self.game.order!(order)
+        return
+      }
+      None => {}
+    }
+    match parts.get(0) {
+      "T" => { self.owed += n }
+      "H" => {
+        if n != self.game.sum() {
+          // The copies differ: the host is asked for its game again.
+          self.synced = false
+          self.owed = 0
+          self.out.append!("R\n")
+        }
+      }
+      _ => {}
+    }
+  }
+
+  // The guest does what the host did, a few steps in a frame at most.
+  func drain!() -> Unit {
+    let! at = 0
+    let! budget = 10
+    while budget > 0 && (self.owed > 0 || at < self.inq.size()) {
+      if self.owed > 0 {
+        self.game.step!(beat)
+        self.owed -= 1
+        budget -= 1
+      } else {
+        self.line!(self.inq.get(at))
+        at += 1
+      }
+    }
+    if at > 0 { self.inq = self.inq.slice(at, self.inq.size()) }
+  }
+
+  // The host is the clock: it steps while the guest is there, and says how many steps.
+  func lead!(seconds: Float) -> Unit {
+    if !self.live || self.game.won || self.game.lost { return }
+    self.acc += seconds
+    let steps = (self.acc / beat).toInt().min(8)
+    if steps == 0 { return }
+    self.acc = math.min(self.acc - steps.toFloat() * beat, 0.1)
+    for let k in 0..steps { self.game.step!(beat) }
+    self.out.append!("T ${steps}\n")
+    let before = self.ticks
+    self.ticks += steps
+    if before / 150 != self.ticks / 150 { self.out.append!("H ${self.game.sum()}\n") }
+  }
+
+  func say!(words: String) -> Unit {
+    self.notes.append!(Note(words, self.clock + 6.0))
+    if self.notes.size() > 4 { self.notes = self.notes.slice(self.notes.size() - 4, self.notes.size()) }
+  }
+
+  func choose!(chosen: Chosen, node: Int) -> Unit {
+    self.chosen = chosen
+    self.view = View(...self.view, picked: node, path: [])
+  }
+
+  func cancel!() -> Unit { self.choose!(Nothing, -1) }
+
+  // No road is being laid: a click on a mountain means the nearest place that takes something.
+  func free() -> Bool {
+    match self.chosen {
+      FlagAt(_) => false
+      _ => true
+    }
+  }
+
+  // What stands at a node becomes the choice.
+  func pick!(n: Int) -> Unit {
+    let o = self.game.obj.get(n)
+    match {
+      when o == oFlag => {
+        let f = self.game.objv.get(n)
+        let flag = self.game.flags.get(f)
+        if flag.owner == self.game.me {
+          self.choose!(FlagAt(f), n)
+        } else {
+          if flag.bld >= 0 { self.choose!(House(flag.bld), self.game.blds.get(flag.bld).node) } else { self.cancel!() }
+        }
+      }
+      when o == oBld || o == oYard => {
+        let id = self.game.objv.get(n)
+        self.choose!(House(id), self.game.blds.get(id).node)
+      }
+      when self.game.road.get(n) > 0 => self.choose!(RoadAt(self.game.road.get(n) - 1, n), n)
+      _ => self.choose!(Spot(n), n)
+    }
+  }
+
+  func click!(n: Int) -> Unit {
+    if n < 0 { return }
+    match self.chosen {
+      FlagAt(let f) => {
+        let from = self.game.flags.get(f).node
+        if n == from {
+          self.cancel!()
+          return
+        }
+        let fresh = self.game.obj.get(n) != oFlag
+        let path = self.game.roadPath(from, n)
+        if path.size() > 1 && self.do!(Order(kind: 2, path: path)) {
+          // From a new flag the road goes on; at a flag that stood there it ends.
+          if fresh && self.game.obj.get(n) == oFlag { self.choose!(FlagAt(self.game.objv.get(n)), n) } else { self.cancel!() }
+          return
+        }
+        let o = self.game.obj.get(n)
+        if o == oFlag || o == oBld || o == oYard {
+          self.pick!(n)
+        } else {
+          self.say!("Tędy nie da się poprowadzić drogi: szlak musi biec po własnej, wolnej ziemi.")
+        }
+      }
+      _ => self.pick!(n)
+    }
+  }
+
+  // The road that would be built to the node under the mouse.
+  func preview!() -> Unit {
+    let path: Array<Int> = match self.chosen {
+      FlagAt(let f) when self.view.hover >= 0 => self.game.roadPath(self.game.flags.get(f).node, self.view.hover)
+      _ => []
+    }
+    self.view = View(...self.view, path: path)
+  }
+
+  func hover!(n: Int) -> Unit {
+    if n == self.view.hover { return }
+    self.view = View(...self.view, hover: n)
+    self.preview!()
+  }
+
+  func drag!(d: Drag) -> Unit {
+    self.tall = d.height
+    if !self.dragging {
+      self.dragging = true
+      self.lastX = d.x
+      self.lastY = d.y
+      self.moved = 0.0
+    }
+    let dx = d.x - self.lastX
+    let dy = d.y - self.lastY
+    self.moved += math.abs(dx) + math.abs(dy)
+    self.lastX = d.x
+    self.lastY = d.y
+    if self.moved > 6.0 {
+      let per = 2.0 * self.view.dist * math.tan(0.35) / math.max(self.tall, 100.0)
+      let rise = 0.66 + (self.view.dist - 7.0) / 63.0 * 0.42
+      self.view = self.view.moved(-dx * per, dy * per / math.sin(rise))
+    }
+    if d.done {
+      self.dragging = false
+      if self.moved <= 6.0 { self.click!(draw.nodeUnder(self.game, self.view, d.x, d.y, d.width, d.height, snap: self.free())) }
+    }
+  }
+
+  func speed!(speed: Int) -> Unit {
+    if self.role == 0 { self.speed = speed }
+  }
+
+  func unstale!() -> Unit { self.stale = false }
+
+  func marks!() -> Unit {
+    self.view = View(...self.view, marks: !self.view.marks)
+    self.stale = true
+  }
+
+  func act!(action: String) -> Unit {
+    let parts = action.split(":")
+    let arg = (parts.at(1) ?? "").toInt() ?? 0
+    match parts.get(0) {
+      "cancel" => self.cancel!()
+      "intro" => {
+        self.intro = false
+        // A first island not yet played on is made again with the robbers chosen.
+        if !self.saved && self.role == 0 && self.game.level != self.level && self.game.time < 1.0 { self.restart = true }
+      }
+      "fresh" => {
+        self.intro = false
+        self.restart = self.role == 0
+      }
+      "level" => { self.level = arg.clamp(0, 2) }
+      "decide" => {
+        if self.role == 0 { self.game.decide!(arg) }
+      }
+      "dropdeal" => {
+        if self.role == 0 { self.game.dropDeal!() }
+      }
+      "quests" => { self.goals = !self.goals }
+      "continue" => { self.cheered = true }
+      "marks" => self.marks!()
+      "speed" => self.speed!(arg)
+      "zoom" => { self.view = self.view.zoomed(if parts.at(1) == Some("in") { 0.75 } else { 1.33 }) }
+      "turn" => { self.view = self.view.turned(if parts.at(1) == Some("left") { 0.5236 } else { -0.5236 }) }
+      "newgame" => {
+        if self.role != 2 {
+          if self.sure > self.clock { self.restart = true } else { self.sure = self.clock + 4.0 }
+        }
+      }
+      "newgame!" => { self.restart = self.role != 2 }
+      "lobby" => { self.intro = self.role == 0 }
+      "host" => { self.want = 1 }
+      "join" => { self.want = 2 }
+      "leave" => { self.want = 3 }
+      "build" => {
+        match self.chosen {
+          Spot(let n) => {
+            let done = self.do!(Order(kind: 0, a: arg, b: n))
+            if self.role == 2 {
+              self.cancel!()
+              return
+            }
+            if done {
+              let id = self.game.blds.size() - 1
+              let flag = self.game.blds.get(id).flag
+              if self.game.flags.get(flag).roads.size() == 0 { self.choose!(FlagAt(flag), self.game.flags.get(flag).node) } else { self.choose!(House(id), n) }
+            } else {
+              self.say!("Tutaj to się nie zmieści.")
+            }
+          }
+          _ => {}
+        }
+      }
+      "flag" => {
+        match self.chosen {
+          Spot(let n) => self.flagAt!(n, "")
+          _ => {}
+        }
+      }
+      "roadflag" => {
+        match self.chosen {
+          RoadAt(_, let n) => self.flagAt!(n, "Flagi nie mogą stać tuż obok siebie.")
+          _ => {}
+        }
+      }
+      "unroad" => {
+        match self.chosen {
+          RoadAt(let r, _) => {
+            let done = self.do!(Order(kind: 3, a: r))
+            self.cancel!()
+          }
+          _ => {}
+        }
+      }
+      "unflag" => {
+        match self.chosen {
+          FlagAt(let f) => {
+            if self.do!(Order(kind: 4, a: f)) { self.cancel!() }
+          }
+          _ => {}
+        }
+      }
+      "demolish" => {
+        match self.chosen {
+          House(let id) => {
+            if self.do!(Order(kind: 5, a: id)) { self.cancel!() }
+          }
+          _ => {}
+        }
+      }
+      "attack" => {
+        match self.chosen {
+          House(let id) => {
+            let went = self.do!(Order(kind: 6, a: id, b: arg.max(1)))
+            if self.role != 2 || went { self.say!(if went { "Żołnierze ruszyli do ataku." } else { "Żołnierze nie znaleźli drogi do celu." }) }
+          }
+          _ => {}
+        }
+      }
+      _ => {}
+    }
+  }
+
+  func key!(place: String) -> Unit {
+    match place {
+      "Escape" => self.cancel!()
+      "Space" => self.marks!()
+      "KeyP" => self.speed!(if self.speed == 0 { 1 } else { 0 })
+      "Digit1" => self.speed!(1)
+      "Digit2" => self.speed!(2)
+      "Digit3" => self.speed!(4)
+      "Enter" => { self.intro = false }
+      _ => {}
+    }
+  }
+
+  func took!(input: Input) -> Unit {
+    self.held.took!(input)
+    match input {
+      KeyDown(let stroke) => self.key!(stroke.place)
+      _ => {}
+    }
+  }
+
+  // What was chosen may be gone: a road rebuilt, a building pulled down.
+  func settle!() -> Unit {
+    let gone = match self.chosen {
+      FlagAt(let f) => !self.game.flags.get(f).alive
+      RoadAt(let r, _) => !self.game.roads.get(r).alive
+      House(let id) => !self.game.blds.get(id).alive
+      Spot(let n) => self.game.obj.get(n) != 0 || self.game.road.get(n) != 0
+      Nothing => false
+    }
+    if gone { self.cancel!() }
+  }
+
+  // A frame: the camera follows the keys, and the settlement lives on.
+  func frame!(seconds: Float) -> Unit {
+    self.clock += seconds
+    let held = self.held
+    let go: (String, String) -> Float = (a, b) => if held.has(a) || held.has(b) { 1.0 } else { 0.0 }
+    let pace = self.view.dist * 0.95 * seconds
+    let right = go("KeyD", "ArrowRight") - go("KeyA", "ArrowLeft")
+    let ahead = go("KeyW", "ArrowUp") - go("KeyS", "ArrowDown")
+    if right != 0.0 || ahead != 0.0 { self.view = self.view.moved(right * pace, ahead * pace) }
+    let turn = go("KeyQ", "KeyQ") - go("KeyE", "KeyE")
+    if turn != 0.0 { self.view = self.view.turned(turn * 1.7 * seconds) }
+    let zoom = go("KeyF", "Minus") - go("KeyR", "Equal")
+    if zoom != 0.0 { self.view = self.view.zoomed(1.0 + zoom * 1.3 * seconds) }
+    self.view = self.view.after(seconds)
+    match self.role {
+      0 => {
+        if !self.intro && !self.game.lost {
+          for let k in 0..self.speed { self.game.step!(math.min(seconds, 0.05)) }
+        }
+      }
+      1 => self.lead!(seconds)
+      _ => self.drain!()
+    }
+    for let line in self.game.told!() { self.say!(line) }
+    let loud = self.game.shouted!()
+    self.waiting = self.waiting.concat(loud)
+    if self.clock > self.bannerUntil {
+      if self.waiting.size() > 0 {
+        self.banner = self.waiting.get(0)
+        self.waiting = self.waiting.slice(1, self.waiting.size())
+        self.bannerUntil = self.clock + 5.0
+      } else {
+        self.banner = ""
+      }
+    }
+    // A victory alone goes into the records once.
+    if self.role == 0 && self.game.won && !self.game.scored {
+      self.game.score!()
+      let minutes = (self.game.time / 60.0).toInt().max(1)
+      let level = self.game.level.clamp(0, 2)
+      while self.best.size() < 3 { self.best.append!(0) }
+      let was = self.best.get(level)
+      self.record = was == 0 || minutes < was
+      if self.record { self.best.set!(level, minutes) }
+    }
+    self.settle!()
+    if self.notes.size() > 0 && self.notes.get(0).until < self.clock { self.notes = self.notes.slice(1, self.notes.size()) }
+  }
+}
+
+// The picture fills the panel; everything else lies over it.
+func whole(app: App) -> Item {
+  el("div.relative.flex-1", [
+    scene.view("div#world.absolute.inset-0").onDrag("map").onHover("over").onMenu("cancel"),
+    el("div#left.absolute.flex.flex-col.gap-2", [hud.rank(app.game), hud.top(app.game), hud.hint(app.game, app.view.hover), hud.toasts(app.notes.map(n => n.words))]).css("left: 12px; top: 10px"),
+    el("div#right.absolute.flex.flex-col.gap-2", [hud.quests(app.game, app.goals), hud.deal(app.game)]).css("right: 12px; top: 10px"),
+    hud.context(app.game, app.chosen),
+    hud.corner(app.speed, app.view.marks, app.sure > app.clock, role: app.role, note: app.note),
+    hud.event(app.game),
+    hud.banner(app.banner),
+    hud.intro(app.intro, app.saved, address: app.address, level: app.level),
+    hud.victory(hud.wonBy(app.game) && !app.cheered, app.game, role: app.role, best: best(app), fresh: app.record),
+    hud.defeat(hud.lostBy(app.game), app.game, role: app.role)
+  ]).css("margin: -20px; overflow: hidden; font-size: 13px; user-select: none; color: #f6ead0")
+}
+
+// The record for the robbers of the game played.
+func best(app: App) -> Int { app.best.at(app.game.level) ?? 0 }
+
+// Shows again the parts over the picture whose content changed since they were shown.
+async func refresh(panel: Panel, app: App, before: Map<String, String>) -> Map<String, String> {
+  let! said = before
+  let parts = [
+    "rank", hud.rankKey(app.game),
+    "deal", hud.dealKey(app.game),
+    "event", hud.eventKey(app.game),
+    "banner", app.banner,
+    "top", hud.topKey(app.game),
+    "hint", hud.hintKey(app.game, app.view.hover),
+    "toasts", app.notes.map(n => n.words).join("|"),
+    "quests", hud.questsKey(app.game, app.goals),
+    "ctx", hud.contextKey(app.game, app.chosen),
+    "corner", "${app.speed} ${app.view.marks} ${app.sure > app.clock} ${app.role} ${app.note}",
+    "intro", "${app.intro} ${app.level}",
+    "victory", "${hud.wonBy(app.game) && !app.cheered} ${app.role}",
+    "defeat", "${hud.lostBy(app.game)} ${app.role}"
+  ]
+  for let k in 0..parts.size() / 2 {
+    let id = parts.get(k * 2)
+    let key = parts.get(k * 2 + 1)
+    if said.find(id) != Some(key) {
+      said.set!(id, key)
+      let item = match id {
+        "rank" => hud.rank(app.game)
+        "deal" => hud.deal(app.game)
+        "event" => hud.event(app.game)
+        "banner" => hud.banner(app.banner)
+        "top" => hud.top(app.game)
+        "hint" => hud.hint(app.game, app.view.hover)
+        "toasts" => hud.toasts(app.notes.map(n => n.words))
+        "quests" => hud.quests(app.game, app.goals)
+        "ctx" => hud.context(app.game, app.chosen)
+        "corner" => hud.corner(app.speed, app.view.marks, app.sure > app.clock, role: app.role, note: app.note)
+        "intro" => hud.intro(app.intro, app.saved, address: app.address, level: app.level)
+        "defeat" => hud.defeat(hud.lostBy(app.game), app.game, role: app.role)
+        _ => hud.victory(hud.wonBy(app.game) && !app.cheered, app.game, role: app.role, best: best(app), fresh: app.record)
+      }
+      await panel.update(id, item)
+    }
+  }
+  said
+}
+
+// state.json is the game exactly as it is, read back by the same code; game.txt is the
+// settlement in a form of its own, which later versions of the game still read.
+async func keep(store: Option<Folder>, app: App) -> Unit {
+  match store {
+    Some(let folder) => {
+      match await folder.writeText("state.json", json.encode(stateOf(app))) {
+        Ok(_) => {}
+        Err(let why) => print("the state was not saved: ${why}")
+      }
+      // The game alone waits in solo.json and game.txt while a duel is played.
+      if app.role == 0 && !app.game.versus() {
+        match await folder.writeText("solo.json", json.encode(app.game)) {
+          Ok(_) => {}
+          Err(let why) => print("the game alone was not saved: ${why}")
+        }
+        match await folder.writeText("game.txt", save.written(app.game)) {
+          Ok(_) => {}
+          Err(let why) => print("the game was not saved: ${why}")
+        }
+      }
+    }
+    None => {}
+  }
+}
+
+// The app as it was left: from state.json, or else the settlement of game.txt, or else a new island.
+async func begin(store: Option<Folder>) -> App {
+  match store {
+    Some(let folder) => {
+      let state: Option<State> = (await folder.readText("state.json")).ok().map(text => json.decode(text)).flat()
+      match state {
+        Some(let was) => {
+          match was.game {
+            Some(let game) => {
+              let! app = App(game, was.view ?? viewOf(game), chosen: was.chosen, speed: was.speed, intro: was.intro, saved: true, goals: was.goals, cheered: was.cheered, role: was.role, address: was.address, level: was.level, best: was.best, record: was.record)
+              app.settle!()
+              if !app.intro && app.role == 0 { app.say!("Gra wznowiona dokładnie tam, gdzie została przerwana.") }
+              return app
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+      let kept: Option<Game> = (await folder.readText("game.txt")).ok().map(text => save.read(text)).flat()
+      match kept {
+        Some(let game) => return App(game, viewOf(game), saved: true)
+        None => {}
+      }
+    }
+    None => {}
+  }
+  let first = newGame(1 + random.below(100000))
+  App(first, viewOf(first))
+}
+
+// The game alone as it was left when a duel began, or a new island.
+async func alone(store: Option<Folder>) -> Game {
+  match store {
+    Some(let folder) => {
+      let whole: Option<Game> = (await folder.readText("solo.json")).ok().map(text => json.decode(text)).flat()
+      match whole {
+        Some(let game) => return game
+        None => {}
+      }
+      let kept: Option<Game> = (await folder.readText("game.txt")).ok().map(text => save.read(text)).flat()
+      match kept {
+        Some(let game) => return game
+        None => {}
+      }
+    }
+    None => {}
+  }
+  newGame(1 + random.below(100000))
+}
+
+let hosting = "przyjmuje drugiego gracza pojedynku w Kasztelanii"
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  let! stage = match await panel.stage() {
+    Ok(let s) => s
+    Err(let why) => {
+      await panel.show(el("div.p-6", [item.span("div.text-lg.font-bold", "Ta gra potrzebuje grafiki 3D, a ten komputer jej nie udostępnia."), item.span("div.text-sm", why)]))
+      while (await panel.event()) != Closed {}
+      return Ok(())
+    }
+  }
+  let store = (await grant.storage()).ok()
+  let! app = await begin(store)
+  await panel.show(whole(app))
+  let! parts = (await draw.setup(stage, app.game))?
+  app.game.drawn!()
+  await panel.holdKeys(true)
+  await panel.focus("")
+  let inbox = link.inbox()
+  let! listener: Option<Listener> = None
+  let! wire: Option<Connection> = None
+  let! lines = Lines()
+  let! seen = 0
+  let! retry = 0.0
+  if app.role == 1 {
+    match await grant.listen(link.port, hosting, () => link.door(inbox)) {
+      Ok(let opened) => { listener = Some(opened) }
+      Err(let why) => {
+        app.say!("Nie udało się wznowić pojedynku (port ${link.port}): ${why}")
+        app.act!("leave")
+      }
+    }
+  }
+  let! said: Map<String, String> = [:]
+  let! sinceHud = 0.0
+  let! sinceSave = 0.0
+  let! complained = false
+  let! event = panel.event().then(Did)
+  let! input = panel.input().then(Got)
+  let! frame = panel.frame().then(Shown)
+  while true {
+    let! now = false
+    match await task.first([event, input, frame]) {
+      Did(Closed) => {
+        await keep(store, app)
+        return Ok(())
+      }
+      Did(Restarting) => {
+        // New code is about to start: it goes on from exactly here, with what state.json holds.
+        await keep(store, app)
+        event = panel.event().then(Did)
+      }
+      Did(let what) => {
+        match what {
+          Clicked(let action) => {
+            app.act!(action)
+            if action == "intro" || action == "host" || action == "join" { await panel.focus("") }
+          }
+          Changed("address", let text) => app.address!(text)
+          Submitted("address", let text) => {
+            app.address!(text)
+            app.act!("join")
+            await panel.focus("")
+          }
+          Dragged("map", let d) => {
+            app.drag!(d)
+            if !d.done { app.hover!(draw.nodeUnder(app.game, app.view, d.x, d.y, d.width, d.height, snap: app.free())) }
+          }
+          Hovered("over", let h) => app.hover!(if h.done { -1 } else { draw.nodeUnder(app.game, app.view, h.x, h.y, h.width, h.height, snap: app.free()) })
+          _ => {}
+        }
+        now = true
+        event = panel.event().then(Did)
+      }
+      Got(let what) => {
+        app.took!(what)
+        now = true
+        input = panel.input().then(Got)
+      }
+      Shown(let ms) => {
+        let seconds = ms / 1000.0
+        if app.role != 0 {
+          let mail = await inbox->take!()
+          let live = !mail.ended && match mail.conn {
+            Some(_) => true
+            None => false
+          }
+          wire = if live { mail.conn } else { None }
+          if mail.opened != seen {
+            seen = mail.opened
+            lines = Lines()
+            app.joined!(live)
+          }
+          let! got: Array<String> = []
+          for let part in mail.parts { got = got.concat(lines.took!(part)) }
+          app.heard!(got, live, mail.trouble)
+          if app.role == 2 && !live && !mail.dialing {
+            retry -= seconds
+            if retry <= 0.0 {
+              retry = 3.0
+              match link.addressOf(app.address) {
+                Some(let to) => { let going: Future<Unit> = link.dial(inbox, to.host, to.port) }
+                None => {}
+              }
+            }
+          }
+        }
+        app.frame!(seconds)
+        if app.role != 0 {
+          let words = app.outgoing!()
+          match wire {
+            Some(let connection) when words != "" => { let sent = await connection.write(words.utf8()) }
+            _ => {}
+          }
+        }
+        sinceHud += seconds
+        sinceSave += seconds
+        let dirty = app.game.dirty | (if app.stale { dRoom } else { 0 })
+        if dirty != 0 {
+          (await draw.sync(stage, parts, app.game, dirty, app.view.marks))?
+          app.game.drawn!()
+          app.unstale!()
+          app.preview!()
+        }
+        match await stage.draw("world", draw.worldOf(app.game, parts, app.view)) {
+          Ok(_) => {}
+          Err(let why) => {
+            if await stage.gone() {
+              // The graphics card was lost: everything is put on a new stage.
+              stage = (await panel.stage())?
+              parts = (await draw.setup(stage, app.game))?
+            } else {
+              if !complained { print("a frame was not drawn: ${why}") }
+              complained = true
+            }
+          }
+        }
+        frame = panel.frame().then(Shown)
+      }
+    }
+    let! remake = false
+    if app.want != 0 {
+      let want = app.want
+      app.wanted!()
+      match {
+        when want == 1 && app.role == 0 => {
+          await keep(store, app)
+          await inbox->reset!()
+          match await grant.listen(link.port, hosting, () => link.door(inbox)) {
+            Ok(let opened) => {
+              listener = Some(opened)
+              app = next(app, newGame(1 + random.below(100000), mode: 1), 1)
+              remake = true
+            }
+            Err(let why) => app.say!("Nie udało się otworzyć portu ${link.port}: ${why}")
+          }
+        }
+        when want == 2 && app.role == 0 => {
+          match link.addressOf(app.address) {
+            Some(_) => {
+              await keep(store, app)
+              await inbox->reset!()
+              app.guest!()
+              retry = 0.0
+            }
+            None => app.say!("Nie rozumiem tego adresu. Wpisz na przykład 127.0.0.1 albo 127.0.0.1:${link.port}.")
+          }
+        }
+        when want == 3 && app.role != 0 => {
+          match listener {
+            Some(let open) => open.close()
+            None => {}
+          }
+          match wire {
+            Some(let connection) => connection.close()
+            None => {}
+          }
+          listener = None
+          wire = None
+          await inbox->reset!()
+          app = next(app, await alone(store), 0)
+          app.say!("Pojedynek opuszczony: to znów gra jednoosobowa.")
+          remake = true
+        }
+        _ => {}
+      }
+      now = true
+    }
+    if app.restart {
+      if app.role == 1 {
+        app = next(app, newGame(1 + random.below(100000), mode: 1), 1)
+        app.resend!()
+      } else {
+        app = next(app, newGame(1 + random.below(100000), level: app.level), 0)
+      }
+      remake = true
+    }
+    if remake || app.fresh {
+      stage = (await panel.stage())?
+      parts = (await draw.setup(stage, app.game))?
+      app.game.drawn!()
+      app.shown!()
+      now = true
+    }
+    if now || sinceHud > 0.2 {
+      sinceHud = 0.0
+      said = await refresh(panel, app, said)
+    }
+    if sinceSave > 40.0 {
+      sinceSave = 0.0
+      await keep(store, app)
+    }
+  }
+  Ok(())
+}

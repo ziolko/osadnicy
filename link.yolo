@@ -1,0 +1,144 @@
+// A duel over the network. One computer is the host: it keeps the time and says, line by line,
+// what happens when; the guest's game does the same things at the same moments of its own
+// copy. So only orders and counts of steps cross the wire, never the settlement itself, except
+// once at the start and whenever the two copies are found to differ.
+//
+//   host to guest:   V n       the version of these lines
+//                    S json    the whole game, to go on from
+//                    O ...     an order to carry out now
+//                    T n       n steps of a thirtieth of a second
+//                    H sum     what Game.sum gives the host now
+//   guest to host:   O ...     an order the guest asks for
+//                    R         the copies differ: the whole game again, please
+import std/grant
+import std/net/stream.{Connection, Handler}
+import sim.{Order}
+
+pub let version = 1
+pub let port = 7777
+
+pub func orderLine(o: Order) -> String { "O ${o.side} ${o.kind} ${o.a} ${o.b} ${o.path.map(n => "${n}").join(",")}\n" }
+
+// None for a line that is no order.
+pub func orderOf(line: String) -> Option<Order> {
+  let parts = line.split(" ")
+  if parts.size() < 5 || parts.get(0) != "O" { return None }
+  let! path: Array<Int> = []
+  if parts.size() > 5 && parts.get(5) != "" {
+    for let word in parts.get(5).split(",") { path.append!(word.toInt()?) }
+  }
+  Some(Order(side: parts.get(1).toInt()?, kind: parts.get(2).toInt()?, a: parts.get(3).toInt()?, b: parts.get(4).toInt()?, path: path))
+}
+
+// "host:port" or "host" as a person types it.
+pub struct Address {
+  pub host: String
+  pub port: Int
+}
+
+pub func addressOf(text: String) -> Option<Address> {
+  let parts = text.trim().split(":")
+  if parts.size() == 0 || parts.size() > 2 || parts.get(0).trim() == "" { return None }
+  let at = if parts.size() == 2 { parts.get(1).trim().toInt()? } else { port }
+  if at < 1 || at > 65535 { return None }
+  Some(Address(parts.get(0).trim(), at))
+}
+
+// What came from the other side since it was last asked for.
+pub struct Mail {
+  pub conn: Option<Connection>
+  pub parts: Array<Bytes>
+  pub opened: Int               // how many connections there have been: a new number, a new one
+  pub ended: Bool               // the newest one is over
+  pub dialing: Bool             // a connection is being made, or read
+  pub trouble: String           // why the last one could not be made
+}
+
+// Where what comes over the newest connection waits for the game's loop.
+pub struct Inbox {
+  conn: Option<Connection> = None
+  parts: Array<Bytes> = []
+  opened: Int = 0
+  ended: Bool = false
+  dialing: Bool = false
+  trouble: String = ""
+}
+
+impl Inbox {
+  pub func opened!(connection: Connection) -> Int {
+    self.conn = Some(connection)
+    self.parts = []
+    self.opened += 1
+    self.ended = false
+    self.opened
+  }
+
+  pub func came!(number: Int, data: Bytes) -> Unit {
+    if number == self.opened { self.parts.append!(data) }
+  }
+
+  pub func closed!(number: Int) -> Unit {
+    if number == self.opened { self.ended = true }
+  }
+
+  // Forgets the connection there was: what still comes over it is dropped.
+  pub func reset!() -> Unit {
+    self.conn = None
+    self.parts = []
+    self.opened += 1
+    self.ended = true
+    self.trouble = ""
+  }
+
+  pub func dialing!(on: Bool, trouble: String) -> Unit {
+    self.dialing = on
+    self.trouble = trouble
+  }
+
+  pub func take!() -> Mail {
+    let mail = Mail(self.conn, self.parts, self.opened, self.ended, self.dialing, self.trouble)
+    self.parts = []
+    mail
+  }
+}
+
+// Reads a connection to its end into the inbox.
+pub async func pump(inbox: Actor<Inbox>, connection: Connection) -> Unit {
+  let number = await inbox->opened!(connection)
+  let! open = true
+  while open {
+    let data = await connection.read(65536)
+    if data.size() == 0 { open = false } else { await inbox->came!(number, data) }
+  }
+  await inbox->closed!(number)
+}
+
+// The guest's side: connects to the host and reads until the connection ends.
+pub async func dial(inbox: Actor<Inbox>, host: String, at: Int) -> Unit {
+  await inbox->dialing!(true, "")
+  let made = match await grant.connection(host, at, "łączy się z gospodarzem pojedynku w Kasztelanii") {
+    Ok(let remote) => await remote.connect()
+    Err(let why) => Err(why)
+  }
+  match made {
+    Ok(let connection) => {
+      await pump(inbox, connection)
+      connection.close()
+      await inbox->dialing!(false, "")
+    }
+    Err(let why) => await inbox->dialing!(false, why)
+  }
+}
+
+// What the host's listener gives each guest that connects.
+pub struct Door {
+  inbox: Actor<Inbox>
+}
+
+impl Handler for Door {
+  async func handle!(connection: Connection) -> Unit { await pump(self.inbox, connection) }
+}
+
+pub func inbox() -> Actor<Inbox> { spawn Inbox() }
+
+pub func door(inbox: Actor<Inbox>) -> Actor<Door> { spawn Door(inbox) }
